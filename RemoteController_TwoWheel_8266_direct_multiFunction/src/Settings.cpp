@@ -45,6 +45,12 @@ float Settings::joy2_voltageMidTurn   = 1.50f;
 float Settings::joy2_deadzoneOffsetFB   = 0.05f;
 float Settings::joy2_deadzoneOffsetTurn = 0.05f;
 
+// ==================== 飞控 PID 参数 (Betaflight 0..255 刻度) ====================
+uint8_t Settings::fc_pid_angle_p = 25;
+uint8_t Settings::fc_pid_rate_p  = 45;
+uint8_t Settings::fc_pid_rate_i  = 80;
+uint8_t Settings::fc_pid_rate_d  = 38;
+
 // ADS1115 通道配置
 const uint8_t Settings::ADS1115_ADDRESS       = 0x48;
 const uint8_t Settings::ADS_JOY1_CHANNEL_UD   = 0;  // A0: Joystick1 上下
@@ -173,6 +179,12 @@ void Settings::load() {
         }
     }
 
+    // 飞控 PID 参数
+    fc_pid_angle_p = doc["fc_pid_angle_p"] | 25;
+    fc_pid_rate_p  = doc["fc_pid_rate_p"]  | 45;
+    fc_pid_rate_i  = doc["fc_pid_rate_i"]  | 80;
+    fc_pid_rate_d  = doc["fc_pid_rate_d"]  | 38;
+
     Serial.printf("[Settings] Loaded /settings.json → J1 LR:[%.2f/%.2f/%.2f] UD:[%.2f/%.2f/%.2f] J2 FB:[%.2f/%.2f/%.2f] T:[%.2f/%.2f/%.2f]\n",
         joy1_voltageMinLR, joy1_voltageMidLR, joy1_voltageMaxLR,
         joy1_voltageMinUD, joy1_voltageMidUD, joy1_voltageMaxUD,
@@ -203,6 +215,12 @@ void Settings::save() {
     doc["joy2_deadzoneOffsetFB"]   = joy2_deadzoneOffsetFB;
     doc["joy2_deadzoneOffsetTurn"] = joy2_deadzoneOffsetTurn;
 
+    // 飞控 PID 参数
+    doc["fc_pid_angle_p"] = fc_pid_angle_p;
+    doc["fc_pid_rate_p"]  = fc_pid_rate_p;
+    doc["fc_pid_rate_i"]  = fc_pid_rate_i;
+    doc["fc_pid_rate_d"]  = fc_pid_rate_d;
+
     File file = LittleFS.open("/settings.json", "w");
     if (!file) {
         Serial.println("[Settings] Failed to open settings file for writing");
@@ -231,4 +249,9 @@ void Settings::resetDefaults() {
     joy2_voltageMidTurn   = 0.99f;
     joy2_deadzoneOffsetFB   = 0.05f;
     joy2_deadzoneOffsetTurn = 0.05f;
+
+    fc_pid_angle_p = 25;
+    fc_pid_rate_p  = 45;
+    fc_pid_rate_i  = 80;
+    fc_pid_rate_d  = 38;
 }

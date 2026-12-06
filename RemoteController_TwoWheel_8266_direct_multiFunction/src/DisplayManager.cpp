@@ -2,6 +2,7 @@
 #include "Settings.h"
 #include "DeviceRegistry.h"
 #include "JoystickReader.h"
+#include "UDPManager.h"
 #include <Wire.h>
 
 static const uint32_t JOY_NAV_REPEAT = 200; // ms between joystick-driven moves
@@ -62,6 +63,12 @@ bool DisplayManager::init() {
     _display->clearDisplay();
     _display->setTextColor(SSD1306_WHITE);
     _display->display();
+
+    _savedAngleP = Settings::fc_pid_angle_p;
+    _savedRateP  = Settings::fc_pid_rate_p;
+    _savedRateI  = Settings::fc_pid_rate_i;
+    _savedRateD  = Settings::fc_pid_rate_d;
+
     Serial.println("[Display] SSD1306 initialized successfully");
     return true;
 }
@@ -83,6 +90,15 @@ void DisplayManager::setMode(DisplayMode mode) {
         _currentPage = 0;
         _maxPages = Settings::RUN_MODE_PAGES;
         _settingState = SettingState::SHOW;
+        _settingPage = 0;
+        _savedAngleP = Settings::fc_pid_angle_p;
+        _savedRateP  = Settings::fc_pid_rate_p;
+        _savedRateI  = Settings::fc_pid_rate_i;
+        _savedRateD  = Settings::fc_pid_rate_d;
+        _pidState = PidState::IDLE;
+        _pidSentTime = 0;
+        _pidStateTime = 0;
+        _pidRevertedTime = 0;
     }
 }
 
@@ -90,6 +106,29 @@ DisplayMode DisplayManager::getMode() const { return _mode; }
 
 void DisplayManager::nextPage() {
     _currentPage = (_currentPage + 1) % _maxPages;
+}
+
+void DisplayManager::nextSettingPage() {
+    _settingPage = (_settingPage + 1) % 3;
+    _settingState = SettingState::SHOW;
+    _lastPidNavTime = millis();
+    if (_settingPage == 1) {
+        _savedAngleP = Settings::fc_pid_angle_p;
+        _savedRateP  = Settings::fc_pid_rate_p;
+        _savedRateI  = Settings::fc_pid_rate_i;
+        _savedRateD  = Settings::fc_pid_rate_d;
+        _pidState = PidState::IDLE;
+        _pidSentTime = 0;
+        _pidStateTime = 0;
+        _pidRevertedTime = 0;
+    } else if (_settingPage == 2) {
+        // 进入第 3 页 (飞控板载参数确认页): 自动向飞控发起查询
+        if (_udpManager) {
+            _udpManager->queryPidConfig();
+            _fcPidQueryTime = millis();
+        }
+    }
+    Serial.printf("[Display] Setting page switched to %d/3\n", _settingPage + 1);
 }
 
 uint8_t DisplayManager::getCurrentPage() const { return _currentPage; }
@@ -121,9 +160,37 @@ void DisplayManager::setFlightTelemetry(uint8_t mode, float r, float p, float y,
 }
 SettingState DisplayManager::getSettingState() const { return _settingState; }
 
+void DisplayManager::setUDPManager(UDPManager* udp) {
+    _udpManager = udp;
+}
+
 // ==================== Button Handlers ====================
 
 void DisplayManager::onButtonA() {
+    // Page 2 (调参页): 按 A 键取消未发送的修改, 还原为上次保存/生效的有效数值!
+    if (_settingPage == 1) {
+        Settings::fc_pid_angle_p = _savedAngleP;
+        Settings::fc_pid_rate_p  = _savedRateP;
+        Settings::fc_pid_rate_i  = _savedRateI;
+        Settings::fc_pid_rate_d  = _savedRateD;
+        _pidState = PidState::IDLE;
+        _pidRevertedTime = millis();
+        _pidSentTime = 0;
+        if (_udpManager) _udpManager->clearPidAck();
+        Serial.println("[Display] A: Unsent PID changes cancelled & reverted!");
+        return;
+    }
+
+    // Page 3 (飞控参数确认页): 按 A 键主动向飞控发起重新查询
+    if (_settingPage == 2) {
+        if (_udpManager) {
+            _udpManager->queryPidConfig();
+            _fcPidQueryTime = millis();
+            Serial.println("[Display] A: Re-queried live PID from FC");
+        }
+        return;
+    }
+
     // Button A = Cancel / Back
     switch (_settingState) {
         case SettingState::SHOW:
@@ -141,6 +208,62 @@ void DisplayManager::onButtonA() {
 }
 
 void DisplayManager::onButtonB() {
+    // Page 2 (调参页): 光标在 [SEND TO FC] 时按 B 键发送
+    if (_settingPage == 1) {
+        // ★ 核心安全准则: 飞控非 DISARMED 状态禁止修改 PID！
+        bool fcIsArmed = (_udpManager && _udpManager->isFlightDataFresh() && _udpManager->getFcMode() != 0);
+        if (fcIsArmed) {
+            _pidState = PidState::REJECTED_ARMED;
+            _pidStateTime = millis();
+            Serial.println("[Display] B rejected: FC is ARMED! PID settings only allowed when DISARMED!");
+            return;
+        }
+
+        // 如果正在等待飞控确认回复，屏蔽重复按键
+        if (_pidState == PidState::WAITING_ACK) {
+            Serial.println("[Display] B ignored: Already waiting for FC ACK");
+            return;
+        }
+
+        if (_pidCursor == 4) {
+            if (_udpManager) {
+                _udpManager->sendPidConfig(Settings::fc_pid_angle_p,
+                                           Settings::fc_pid_rate_p,
+                                           Settings::fc_pid_rate_i,
+                                           Settings::fc_pid_rate_d);
+            }
+            _pidState = PidState::WAITING_ACK;
+            _pidSentTime = millis();
+            _pidStateTime = millis();
+            _pidRevertedTime = 0;
+            Serial.println("[Display] Sent PID to FC, now WAITING_ACK");
+        }
+        return;
+    }
+
+    // Page 3 (飞控参数确认页): 按 B 键将飞控当前板载参数复制到本地调参编辑器
+    if (_settingPage == 2) {
+        if (_udpManager && _udpManager->isFcPidSynced()) {
+            Settings::fc_pid_angle_p = _udpManager->getFcLiveAngleP();
+            Settings::fc_pid_rate_p  = _udpManager->getFcLiveRateP();
+            Settings::fc_pid_rate_i  = _udpManager->getFcLiveRateI();
+            Settings::fc_pid_rate_d  = _udpManager->getFcLiveRateD();
+            _savedAngleP = Settings::fc_pid_angle_p;
+            _savedRateP  = Settings::fc_pid_rate_p;
+            _savedRateI  = Settings::fc_pid_rate_i;
+            _savedRateD  = Settings::fc_pid_rate_d;
+            Settings::save();
+            _fcPidCopiedTime = millis();
+            Serial.println("[Display] B: Copied FC live PID into Local Edit & Settings!");
+        } else {
+            if (_udpManager) {
+                _udpManager->queryPidConfig();
+                _fcPidQueryTime = millis();
+            }
+        }
+        return;
+    }
+
     // Button B = Enter / Confirm
     switch (_settingState) {
         case SettingState::SHOW:
@@ -584,6 +707,14 @@ void DisplayManager::drawRunPage5_Flight() {
 // ==================== Setting Mode Pages ====================
 
 void DisplayManager::drawSettingModePage() {
+    if (_settingPage == 1) {
+        drawSettingPage2_FCPID();
+        return;
+    }
+    if (_settingPage == 2) {
+        drawSettingPage3_FCConfirm();
+        return;
+    }
     switch (_settingState) {
         case SettingState::SHOW:     drawSettingDisplay();  break;
         case SettingState::MENU:     drawSettingMenu();     break;
@@ -592,20 +723,21 @@ void DisplayManager::drawSettingModePage() {
 }
 
 void DisplayManager::drawSettingDisplay() {
-    drawTitle("SETTINGS");
+    drawTitle("SETTING 1/3 RC");
     _display->setTextSize(1);
 
-    // Joy1 info
-    _display->setCursor(0, 12);
-    _display->print("J1 Max:");
+    // Joy1 info: 严格控制在 19 字符 (114px < 128px), 杜绝末尾数字折行重叠
+    _display->setCursor(0, 13);
+    _display->print("J1: ");
     _display->print(Settings::joy1_voltageMaxUD, 1);
     _display->print("/");
     _display->print(Settings::joy1_voltageMaxLR, 1);
     _display->print(" Mid:");
     _display->print(Settings::joy1_voltageMidUD, 1);
 
-    _display->setCursor(0, 22);
-    _display->print("J2 Max:");
+    // Joy2 info: 严格控制在 19 字符
+    _display->setCursor(0, 24);
+    _display->print("J2: ");
     _display->print(Settings::joy2_voltageMaxFB, 1);
     _display->print("/");
     _display->print(Settings::joy2_voltageMaxTurn, 1);
@@ -614,26 +746,258 @@ void DisplayManager::drawSettingDisplay() {
 
     // 实时电压
     if (_joystickReader) {
-        _display->setCursor(0, 34);
-        _display->print("Now J1:");
+        _display->setCursor(0, 35);
+        _display->print("Now J1: ");
         _display->print(_joystickReader->getJoy1VoltageUD(), 2);
         _display->print("/");
         _display->print(_joystickReader->getJoy1VoltageLR(), 2);
 
-        _display->setCursor(0, 44);
-        _display->print("Now J2:");
+        _display->setCursor(0, 46);
+        _display->print("Now J2: ");
         _display->print(_joystickReader->getJoy2VoltageFB(), 2);
         _display->print("/");
         _display->print(_joystickReader->getJoy2VoltageTurn(), 2);
     }
 
+    // 底行提示 (长按 B 翻页到 2/3 EDIT PID)
     _display->setCursor(0, 56);
-    IPAddress ip = Settings::WIFI_IP;
-    _display->print(ip[0]); _display->print(".");
-    _display->print(ip[1]); _display->print(".");
-    _display->print(ip[2]); _display->print(".");
-    _display->print(ip[3]); _display->print(":");
-    _display->print(Settings::UDP_LOCAL_PORT);
+    _display->print("Hold B: EDIT PID ->");
+}
+
+void DisplayManager::drawSettingPage2_FCPID() {
+    bool fcIsArmed = (_udpManager && _udpManager->isFlightDataFresh() && _udpManager->getFcMode() != 0);
+
+    // 状态机流转与飞控确认包 (pid_ack) 检测
+    if (_pidState == PidState::WAITING_ACK) {
+        if (_udpManager && _udpManager->hasPidAck()) {
+            if (!_udpManager->isPidAckOk() || _udpManager->isPidAckArmed()) {
+                _pidState = PidState::REJECTED_ARMED;
+                _pidStateTime = millis();
+                Serial.println("[Display] FC rejected: FC is ARMED!");
+            } else {
+                _savedAngleP = Settings::fc_pid_angle_p;
+                _savedRateP  = Settings::fc_pid_rate_p;
+                _savedRateI  = Settings::fc_pid_rate_i;
+                _savedRateD  = Settings::fc_pid_rate_d;
+                Settings::save();
+                _pidState = PidState::CONFIRMED;
+                _pidStateTime = millis();
+                Serial.println("[Display] FC ACK received! Saved to LittleFS, state=CONFIRMED");
+            }
+            _udpManager->clearPidAck();
+        } else if (millis() - _pidSentTime > 2000) {
+            // 超时 2 秒未收到飞控回复
+            _pidState = PidState::TIMEOUT;
+            _pidStateTime = millis();
+            Serial.println("[Display] FC ACK timeout (2000ms), state=TIMEOUT");
+        }
+    } else if (_pidState == PidState::CONFIRMED || _pidState == PidState::TIMEOUT || _pidState == PidState::REJECTED_ARMED) {
+        if (millis() - _pidStateTime > 2000) {
+            _pidState = PidState::IDLE;
+        }
+    }
+
+    handlePidNav();
+    drawTitle("SETTING 2/3 EDIT");
+    _display->setTextSize(1);
+
+    const char* names[4] = { "Angle P", "Rate  P", "Rate  I", "Rate  D" };
+    uint8_t vals[4] = {
+        Settings::fc_pid_angle_p,
+        Settings::fc_pid_rate_p,
+        Settings::fc_pid_rate_i,
+        Settings::fc_pid_rate_d
+    };
+
+    for (uint8_t i = 0; i < 4; ++i) {
+        uint8_t y = 12 + i * 10;
+        _display->setCursor(0, y);
+        if (_pidCursor == i) {
+            _display->print(">");
+        } else {
+            _display->print(" ");
+        }
+        _display->print(names[i]);
+        _display->print(": [ ");
+        if (vals[i] < 100) _display->print(" ");
+        if (vals[i] < 10)  _display->print(" ");
+        _display->print(vals[i]);
+        _display->print(" ]");
+    }
+
+    bool revertedRecent = (millis() - _pidRevertedTime < 1500);
+
+    if (_pidState == PidState::WAITING_ACK) {
+        _display->fillRect(0, 53, 128, 11, SSD1306_WHITE);
+        _display->setTextColor(SSD1306_BLACK);
+        _display->setCursor(4, 54);
+        _display->print("[ SENT! WAIT FC ACK ]");
+        _display->setTextColor(SSD1306_WHITE);
+    } else if (_pidState == PidState::CONFIRMED) {
+        _display->fillRect(0, 53, 128, 11, SSD1306_WHITE);
+        _display->setTextColor(SSD1306_BLACK);
+        _display->setCursor(7, 54);
+        _display->print("[ FC CONFIRMED OK! ]");
+        _display->setTextColor(SSD1306_WHITE);
+    } else if (_pidState == PidState::REJECTED_ARMED) {
+        _display->fillRect(0, 53, 128, 11, SSD1306_WHITE);
+        _display->setTextColor(SSD1306_BLACK);
+        _display->setCursor(7, 54);
+        _display->print("[ FC ARMED / DENIED ]");
+        _display->setTextColor(SSD1306_WHITE);
+    } else if (_pidState == PidState::TIMEOUT) {
+        _display->fillRect(0, 53, 128, 11, SSD1306_WHITE);
+        _display->setTextColor(SSD1306_BLACK);
+        _display->setCursor(4, 54);
+        _display->print("[ FC NO ACK / RETRY ]");
+        _display->setTextColor(SSD1306_WHITE);
+    } else if (revertedRecent) {
+        _display->fillRect(0, 53, 128, 11, SSD1306_WHITE);
+        _display->setTextColor(SSD1306_BLACK);
+        _display->setCursor(7, 54);
+        _display->print("[ REVERTED OK! (A) ]");
+        _display->setTextColor(SSD1306_WHITE);
+    } else if (fcIsArmed) {
+        _display->fillRect(0, 53, 128, 11, SSD1306_WHITE);
+        _display->setTextColor(SSD1306_BLACK);
+        _display->setCursor(4, 54);
+        _display->print("[ FC ARMED: LOCKED! ]");
+        _display->setTextColor(SSD1306_WHITE);
+    } else {
+        _display->setCursor(0, 54);
+        if (_pidCursor == 4) {
+            _display->print("> [ SEND TO FC (B) ]");
+        } else {
+            _display->print("  [ SEND TO FC ]");
+        }
+    }
+}
+
+void DisplayManager::drawSettingPage3_FCConfirm() {
+    // 若尚未收到飞控参数，每 2 秒自动发起一次查询重试
+    if (_udpManager && !_udpManager->isFcPidSynced() && (millis() - _fcPidQueryTime > 2000)) {
+        _udpManager->queryPidConfig();
+        _fcPidQueryTime = millis();
+    }
+
+    drawTitle("FC PID CONFIRM 3/3");
+    _display->setTextSize(1);
+
+    bool synced = (_udpManager && _udpManager->isFcPidSynced());
+    bool fresh  = (_udpManager && _udpManager->isFlightDataFresh());
+    bool armed  = (_udpManager && _udpManager->isFcLiveArmed());
+
+    _display->setCursor(0, 11);
+    if (synced) {
+        if (armed) {
+            _display->print("FC: ARMED (LOCKED)");
+        } else {
+            _display->print("FC: DISARMED  (OK)");
+        }
+    } else if (fresh) {
+        _display->print("FC: CONNECTED (WAIT)");
+    } else {
+        _display->print("FC: OFFLINE / NO ACK");
+    }
+
+    // 4 行参数
+    _display->setCursor(0, 21);
+    _display->print("Angle P : ");
+    if (synced) _display->print(_udpManager->getFcLiveAngleP());
+    else        _display->print("--");
+
+    _display->setCursor(0, 30);
+    _display->print("Rate  P : ");
+    if (synced) _display->print(_udpManager->getFcLiveRateP());
+    else        _display->print("--");
+
+    _display->setCursor(0, 39);
+    _display->print("Rate  I : ");
+    if (synced) _display->print(_udpManager->getFcLiveRateI());
+    else        _display->print("--");
+
+    _display->setCursor(0, 48);
+    _display->print("Rate  D : ");
+    if (synced) _display->print(_udpManager->getFcLiveRateD());
+    else        _display->print("--");
+
+    // 底行提示 / 动作反馈
+    if (millis() - _fcPidCopiedTime < 1500) {
+        _display->fillRect(0, 53, 128, 11, SSD1306_WHITE);
+        _display->setTextColor(SSD1306_BLACK);
+        _display->setCursor(7, 54);
+        _display->print("[ COPIED TO EDIT! ]");
+        _display->setTextColor(SSD1306_WHITE);
+    } else if (millis() - _fcPidQueryTime < 1000) {
+        _display->fillRect(0, 53, 128, 11, SSD1306_WHITE);
+        _display->setTextColor(SSD1306_BLACK);
+        _display->setCursor(10, 54);
+        _display->print("[ QUERYING FC... ]");
+        _display->setTextColor(SSD1306_WHITE);
+    } else {
+        _display->setCursor(0, 56);
+        _display->print("B:Copy->Edit A:Query");
+    }
+}
+
+void DisplayManager::handlePidNav() {
+    if (!_joystickReader) return;
+
+    // ★ 核心安全准则: 飞控非 DISARMED 状态或等待 ACK 期间，严禁摇杆修改数值！
+    bool fcIsArmed = (_udpManager && _udpManager->isFlightDataFresh() && _udpManager->getFcMode() != 0);
+    if (_pidState == PidState::WAITING_ACK || fcIsArmed) return;
+
+    uint32_t now = millis();
+    if (now - _lastPidNavTime < 150) return;
+
+    // Joy1 UD: 上下移动光标 (0..4)
+    float ud1 = _joystickReader->getJoy1VoltageUD();
+    float mid1_ud = Settings::joy1_voltageMidUD;
+    float th1_ud = Settings::joy1_deadzoneOffsetUD + 0.15f;
+    if (ud1 > mid1_ud + th1_ud) {
+        if (_pidCursor > 0) _pidCursor--;
+        _lastPidNavTime = now;
+    } else if (ud1 < mid1_ud - th1_ud) {
+        if (_pidCursor < 4) _pidCursor++;
+        _lastPidNavTime = now;
+    }
+
+    // Joy2 Turn (LR): 左右细调 ±1
+    float lr2 = _joystickReader->getJoy2VoltageTurn();
+    float mid2_lr = Settings::joy2_voltageMidTurn;
+    float th2_lr = Settings::joy2_deadzoneOffsetTurn + 0.15f;
+
+    // Joy2 FB: 上下粗调 ±5
+    float fb2 = _joystickReader->getJoy2VoltageFB();
+    float mid2_fb = Settings::joy2_voltageMidFB;
+    float th2_fb = Settings::joy2_deadzoneOffsetFB + 0.15f;
+
+    int8_t step = 0;
+    if (lr2 > mid2_lr + th2_lr) step = 1;
+    else if (lr2 < mid2_lr - th2_lr) step = -1;
+    else if (fb2 > mid2_fb + th2_fb) step = 5;
+    else if (fb2 < mid2_fb - th2_fb) step = -5;
+
+    if (step != 0 && _pidCursor < 4) {
+        int16_t cur = 0;
+        switch (_pidCursor) {
+            case 0: cur = Settings::fc_pid_angle_p; break;
+            case 1: cur = Settings::fc_pid_rate_p;  break;
+            case 2: cur = Settings::fc_pid_rate_i;  break;
+            case 3: cur = Settings::fc_pid_rate_d;  break;
+        }
+        cur += step;
+        if (cur < 0) cur = 0;
+        if (cur > 255) cur = 255;
+
+        switch (_pidCursor) {
+            case 0: Settings::fc_pid_angle_p = (uint8_t)cur; break;
+            case 1: Settings::fc_pid_rate_p  = (uint8_t)cur; break;
+            case 2: Settings::fc_pid_rate_i  = (uint8_t)cur; break;
+            case 3: Settings::fc_pid_rate_d  = (uint8_t)cur; break;
+        }
+        _lastPidNavTime = now;
+    }
 }
 
 void DisplayManager::drawSettingMenu() {

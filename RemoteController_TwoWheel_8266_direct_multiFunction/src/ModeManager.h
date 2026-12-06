@@ -29,7 +29,8 @@ public:
     bool isRunMode() const;
     bool isSettingMode() const;
     bool isButtonAPressed();
-    bool isButtonBPressed();
+    bool isButtonBPressed();          // 短按 (<500ms)
+    bool isButtonBLongPressed();      // 长按 (>=500ms)
     bool isModeJustChanged();
 
 private:
@@ -38,11 +39,12 @@ private:
     bool _modeChanged;
 
     bool _buttonAPressed;
-    bool _buttonBPressed;
+    bool _buttonBPressed;             // 短按标志
+    bool _buttonBLongPressed;         // 长按标志
 
     WorkMode readModeSwitch();
     bool readButtonA();
-    bool readButtonB();
+    void updateButtonB();
 };
 
 #endif // MODE_MANAGER_H

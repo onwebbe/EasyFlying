@@ -21,6 +21,10 @@ public:
                     float ax, float ay, float az,
                     float mx, float my, float mz, float dt);
     void getQuat(float q[4]) const { q[0]=_q0; q[1]=_q1; q[2]=_q2; q[3]=_q3; }
+    void reset() {
+        _q0 = 1.0f; _q1 = 0.0f; _q2 = 0.0f; _q3 = 0.0f;
+        _exInt = 0.0f; _eyInt = 0.0f; _ezInt = 0.0f;
+    }
 
 private:
     float _q0 = 1, _q1 = 0, _q2 = 0, _q3 = 0;

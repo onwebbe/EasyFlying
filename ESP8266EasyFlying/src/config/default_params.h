@@ -17,24 +17,24 @@ namespace DefaultParams {
 
 // ─── Rate 内环 (500Hz) ────────────────────────────────
 // 单位 kp: (归一化out) / (dps error)
-// 典型小四轴 Betaflight 等效: P≈60, I≈80, D≈30 (适度加大 P 提升响应速度)
-constexpr float RATE_KP[3] = { 0.00333f, 0.00333f, 0.0042f };
-constexpr float RATE_KI[3] = { 0.03f,   0.03f,   0.03f  };
-constexpr float RATE_KD[3] = { 0.00008f, 0.00008f, 0.0f };
+// 针对 52.8g 重载机身阻尼调优: 适度平缓 P, 回落 I 防荡, 显著增强 D 项提供强效刹车阻尼
+constexpr float RATE_KP[3] = { 0.0025f, 0.0025f, 0.0036f };
+constexpr float RATE_KI[3] = { 0.030f,  0.030f,  0.030f  };
+constexpr float RATE_KD[3] = { 0.00010f, 0.00010f, 0.0f };
 
 // Rate PID 的 D 项低通截止 Hz (gyro 已有 42Hz DLPF)
 constexpr float RATE_D_LPF_HZ = 80.0f;
 
-// Rate PID 积分抗饱和: |integral| <= limit
-constexpr float RATE_I_LIMIT = 0.3f;
+// Rate PID 积分抗饱和: 严格限制到 0.12 (防止积分项吃掉 30% 油门导致电机单边停转产生极限环震荡)
+constexpr float RATE_I_LIMIT = 0.12f;
 
-// 单路归一化输出钳位 (过 mixer 前)
-constexpr float RATE_OUT_LIMIT = 0.5f;
+// 单路归一化输出钳位 (防止单轴输出过大吃光油门)
+constexpr float RATE_OUT_LIMIT = 0.35f;
 
 // ─── Angle 外环 (100Hz) ────────────────────────────────
 // 单位: dps_setpoint / deg_error, roll/pitch 共用, yaw 不走 angle 环
-// 典型 self-level: 5.5~7.0 dps/deg (提速自平衡)
-constexpr float ANGLE_KP[2] = { 5.85f, 5.85f };   // [roll, pitch]
+// 柔化至 2.25 dps/deg (消除 1Hz 低频秋千式大摆幅极限环振荡)
+constexpr float ANGLE_KP[2] = { 2.25f, 2.25f };   // [roll, pitch]
 constexpr float ANGLE_KI[2] = { 0.0f, 0.0f };
 constexpr float ANGLE_KD[2] = { 0.0f, 0.0f };
 constexpr float ANGLE_I_LIMIT = 100.0f;         // dps
@@ -46,19 +46,20 @@ constexpr float RX_PITCH_MAX_DEG = 30.0f;
 // yaw 不走 angle, 直接映射到 rate (°/s)
 constexpr float RX_YAW_MAX_DPS   = 180.0f;
 
+// 基础油门上限: 100% (1.00) 满行程直通
+constexpr float THROTTLE_MAX_NORM = 1.0f;
+
 // ─── 状态机 ──────────────────────────────────────────
 constexpr uint16_t ARM_BTNA_HOLD_MS   = 1000;  // btnA 长按进 ARMING
 constexpr uint16_t ARMING_TIMEOUT_MS  = 10000; // ARMING 10s 没确认退回 DISARMED
 constexpr uint16_t ARM_SAFE_THR_PCT   = 50;    // ARM 前 throttle < 5%
 constexpr uint16_t FAILSAFE_RECOVER_MS = 500;  // 恢复 linked 后再等 500ms 回 DISARMED
-// M3+ (2026-10-31): ARMED→FAILSAFE 累计失联容忍, 避免 WiFi 瞬时抖动误触 FAILSAFE
-// (ARMED 下 CPU 从 45%→80%, UDP 真实丢包窗口超 200ms, 和 ARMING 500ms 对齐; 真掉链 500ms 才切 FAILSAFE)
-constexpr uint16_t ARMED_LINK_LOSS_MS  = 500;
-// M3+ (2026-10-31): FAILSAFE→DISARMED 恢复要求 link 持续稳定 N ms (对称于失联判定)
+// 微型室内机安全: 掉链 150ms (3 个包) 即判定失联, 立即断电 (Drop 模式)
+constexpr uint16_t ARMED_LINK_LOSS_MS  = 150;
 constexpr uint16_t FAILSAFE_LINK_STABLE_MS = 300;
 
-// FAILSAFE 油门下降: 1.5s 从当前线性降 0 (quad)
-constexpr uint16_t FAILSAFE_DECAY_MS = 1500;
+// FAILSAFE 油门下降: 0ms 瞬间切断停机 (quad 零延迟断电, 绝不地上磨桨堵转)
+constexpr uint16_t FAILSAFE_DECAY_MS = 0;
 
 // M14+: Joy1 button 长按 3s 触发 level calibration (DISARMED only).
 //   典型 ARM_BTNA_HOLD_MS=1s, 这里取 3s 防误触. 过长影响体验.
@@ -71,10 +72,10 @@ constexpr float RATE_D_SCALE  = 0.00008f / 30.0f;
 constexpr float ANGLE_P_SCALE = 4.5f     / 50.0f;
 
 // Configurator PID Tuning 页"显示值"的默认 (U8 0..255)
-constexpr uint8_t RATE_P_DISP[3] = { 60, 60, 75 };
+constexpr uint8_t RATE_P_DISP[3] = { 45, 45, 65 };
 constexpr uint8_t RATE_I_DISP[3] = { 80, 80, 80 };
-constexpr uint8_t RATE_D_DISP[3] = { 30, 30,  0 };
-constexpr uint8_t ANGLE_P_DISP   = 65;
+constexpr uint8_t RATE_D_DISP[3] = { 38, 38,  0 };
+constexpr uint8_t ANGLE_P_DISP   = 25;
 
 // RC Tuning 默认 (Configurator "Rates" 页)
 constexpr uint8_t RC_RATE_DEFAULT        = 100;

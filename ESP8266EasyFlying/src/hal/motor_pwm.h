@@ -57,7 +57,7 @@ private:
     // quad (default)
     static constexpr uint16_t PWM_FREQ_HZ = 16000;   // M3+ (2026-10-31): 16kHz 是甜蜜点. 低于导致 analogWrite 阻塞爆炸; 高于导致软件 PWM ISR 污染 I2C/浮点
     static constexpr uint16_t DUTY_MIN    = 205;  // 20% 死区下沿
-    static constexpr uint16_t DUTY_MAX    = 970;  // 预留顶端余量
+    static constexpr uint16_t DUTY_MAX    = 1023; // 100% 满负荷极限导通 (榨取 720 电机全部物理推力)
     static constexpr uint16_t DUTY_RANGE  = 1023;
 #endif
 

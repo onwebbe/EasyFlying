@@ -51,15 +51,12 @@ uint16_t MotorPwm::mapOne(float in) {
     if (in > 1.0f) in = 1.0f;
     return (uint16_t)(DUTY_MIN + in * (DUTY_MAX - DUTY_MIN));
 #else
-    // quad: 油门 ≤ 2% 完全停转 (M12.1 修复: 避免 RC 摇杆微噪声从 0 直接阶跃到
-    //   DUTY_MIN=20% duty — 对中位回弹油门摇杆, ±0.05V 死区 + ADC 噪声常漏 1-2%,
-    //   未加阈值时 ARM 后全部电机立刻齐转, 跟摇杆位置无关)
-    //   2% 阈值对应映射 in=0.02 → duty 220 ≈ 21%, 刚过电机启动阈值.
-    //   阈值内 → return 0 (完全不转), 阈值外 → DUTY_MIN..DUTY_MAX 线性.
-    if (in <= 0.02f) return 0;
-    if (in > 1.0f)  in = 1.0f;
+    // quad 飞行映射: 即使姿态环拉到下限 (in=0), 电机也保持在 DUTY_MIN 怠速运转,
+    // 严禁在空中将电机完全断电停转! 彻底消除电机反复骤停/重启带来的 30ms 滞后与 1Hz 剧烈秋千摇摆!
+    // (地面停转由 main.cpp 在油门归零时调用 allOff() 统一处理)
+    if (in < 0.0f) in = 0.0f;
+    if (in > 1.0f) in = 1.0f;
     uint16_t duty = (uint16_t)(DUTY_MIN + in * (DUTY_MAX - DUTY_MIN));
-    if (duty < DUTY_MIN) duty = DUTY_MIN;
     return duty;
 #endif
 }
@@ -107,10 +104,14 @@ void MotorPwm::allOff() {
     writePin(PIN_M3, DUTY_CENTER);
     writePin(PIN_M4, DUTY_CENTER);
 #else
-    // quad: 四路都 0 duty 完全停转
+    // quad: 四路都 0 duty 完全停转, 并强制 digitalWrite LOW 锁死 (防止 16kHz 软件 PWM 寄存器残留高电平)
     writePin(PIN_M1, 0);
     writePin(PIN_M2, 0);
     writePin(PIN_M3, 0);
     writePin(PIN_M4, 0);
+    digitalWrite(PIN_M1, LOW);
+    digitalWrite(PIN_M2, LOW);
+    digitalWrite(PIN_M3, LOW);
+    digitalWrite(PIN_M4, LOW);
 #endif
 }

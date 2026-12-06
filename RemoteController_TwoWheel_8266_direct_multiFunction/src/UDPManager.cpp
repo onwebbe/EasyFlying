@@ -77,6 +77,31 @@ void UDPManager::sendControl(int16_t leftSpeed, int16_t rightSpeed, int16_t thro
     }
 }
 
+void UDPManager::sendPidConfig(uint8_t angleP, uint8_t rateP, uint8_t rateI, uint8_t rateD) {
+    _pidAckReceived = false;
+    _pidAckOk       = false;
+    _pidAckArmed    = false;
+    char buf[128];
+    snprintf(buf, sizeof(buf),
+             "{\"type\":\"set_pid\",\"data\":{\"ap\":%u,\"rp\":%u,\"ri\":%u,\"rd\":%u}}",
+             (unsigned)angleP, (unsigned)rateP, (unsigned)rateI, (unsigned)rateD);
+
+    // 广播到 AP 子网 192.168.4.255:8267, 保证处于 SETTING 模式也能直接发送飞控
+    _udp.beginPacket(IPAddress(192, 168, 4, 255), Settings::UDP_REMOTE_PORT);
+    _udp.write(buf);
+    _udp.endPacket();
+    Serial.printf("[UDP] Sent PID to FC: AngleP=%u RateP=%u RateI=%u RateD=%u\n",
+                  angleP, rateP, rateI, rateD);
+}
+
+void UDPManager::queryPidConfig() {
+    char buf[64] = "{\"type\":\"get_pid\"}";
+    _udp.beginPacket(IPAddress(192, 168, 4, 255), Settings::UDP_REMOTE_PORT);
+    _udp.write(buf);
+    _udp.endPacket();
+    Serial.println("[UDP] Sent get_pid query to FC");
+}
+
 void UDPManager::clearCarData() {
     _carLinkLost    = true;
     _carConnected   = false;
@@ -152,6 +177,44 @@ void UDPManager::_parseStatusPacket(const char* buf, IPAddress remoteIP) {
         _fcArmBlock      = d["b"] | 0;
         _fcRssi          = (int8_t)(d["rs"] | 0);   // M13: 旧 FC 无 rs 字段 → 0, Page 5 识别后不画
         _lastFcTelemTime = millis();
+    }
+    else if (strcmp(type, "pid_ack") == 0) {
+        // ── 飞控在线 PID 修改确认回复 ──
+        JsonObject d = doc["data"];
+        if (d.isNull()) return;
+        int ok = d["ok"] | 0;
+        _pidAckOk       = (ok != 0);
+        _pidAckArmed    = ((d["arm"] | 0) != 0);
+        _pidAckReceived = true;
+        _ackAngleP = d["ap"] | 0;
+        _ackRateP  = d["rp"] | 0;
+        _ackRateI  = d["ri"] | 0;
+        _ackRateD  = d["rd"] | 0;
+        if (_pidAckOk) {
+            _fcLiveAngleP  = _ackAngleP;
+            _fcLiveRateP   = _ackRateP;
+            _fcLiveRateI   = _ackRateI;
+            _fcLiveRateD   = _ackRateD;
+            _fcLiveArmed   = false;
+            _fcPidSynced   = true;
+            _lastFcPidTime = millis();
+        }
+        Serial.printf("[UDP] Received PID ACK from FC: ok=%d ap=%u rp=%u ri=%u rd=%u arm=%d\n",
+                      ok, _ackAngleP, _ackRateP, _ackRateI, _ackRateD, (int)_pidAckArmed);
+    }
+    else if (strcmp(type, "pid_data") == 0) {
+        // ── 飞控板载真实 PID 查询响应 ──
+        JsonObject d = doc["data"];
+        if (d.isNull()) return;
+        _fcLiveAngleP  = d["ap"] | 0;
+        _fcLiveRateP   = d["rp"] | 0;
+        _fcLiveRateI   = d["ri"] | 0;
+        _fcLiveRateD   = d["rd"] | 0;
+        _fcLiveArmed   = ((d["arm"] | 0) != 0);
+        _fcPidSynced   = true;
+        _lastFcPidTime = millis();
+        Serial.printf("[UDP] Received PID DATA from FC: ap=%u rp=%u ri=%u rd=%u arm=%d\n",
+                      _fcLiveAngleP, _fcLiveRateP, _fcLiveRateI, _fcLiveRateD, (int)_fcLiveArmed);
     }
     // 其他 type 静默丢弃
 }

@@ -101,6 +101,12 @@ public:
     // ==================== 按键配置 ====================
     static const uint32_t BUTTON_DEBOUNCE;
 
+    // ==================== 飞控 PID 参数 (Betaflight 0..255 刻度) ====================
+    static uint8_t fc_pid_angle_p;
+    static uint8_t fc_pid_rate_p;
+    static uint8_t fc_pid_rate_i;
+    static uint8_t fc_pid_rate_d;
+
     // ==================== 方法 ====================
     static void init();
     static void save();

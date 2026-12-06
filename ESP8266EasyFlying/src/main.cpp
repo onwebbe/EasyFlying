@@ -41,7 +41,7 @@ static TxStatus     g_tx;
 static ImuMpu6050   g_imu;
 static MahonyAHRS   g_ahrs;
 static MspSerial    g_msp;
-static Cascade      g_pid;
+Cascade             g_pid;      // 非 static: rx_udp 接收遥控器在线调参时应用到 cascade
 static StateMachine g_sm;
 
 static constexpr uint16_t REMOTE_STATUS_PORT = 8266;
@@ -127,9 +127,21 @@ static void task_imu_rate_pid_500hz() {
     // 混控 + 电机输出 (严格按状态机)
     float motor_in[4];
     if (g_sm.pidShouldRun()) {
-        // ARMED: 正常混控
+#if !defined(FRAME_PLANE)
+        if (s_throttle_norm <= 0.02f) {
+            // 油门摇杆归零 (地面怠速/未推油门): 强制全部电机完全停转
+            g_motor.allOff();
+            motor_in[0] = motor_in[1] = motor_in[2] = motor_in[3] = 0.0f;
+        } else {
+            // 飞行中 (油门已推起): 正常混控, 电机最低保持在 DUTY_MIN 怠速, 绝不停转
+            Mixer::mix(s_throttle_norm, pid_out[0], pid_out[1], pid_out[2], motor_in);
+            g_motor.write(motor_in);
+        }
+#else
+        // Plane 正常混控
         Mixer::mix(s_throttle_norm, pid_out[0], pid_out[1], pid_out[2], motor_in);
         g_motor.write(motor_in);
+#endif
     } else if (g_fc.mode == FlightMode::FAILSAFE) {
 #if defined(FRAME_PLANE)
         // Plane FAILSAFE: 失联时固定翼电机全停会直接摔机. 策略: throttle 保 25%
@@ -149,18 +161,9 @@ static void task_imu_rate_pid_500hz() {
             g_motor.write(motor_in);
         }
 #else
-        // Quad FAILSAFE: 1.5s 内 throttle 线性衰减, 姿态保持 (PID 继续跑); 衰减完强制 allOff.
-        // M5 补: 衰减到 0 后不能让姿态 PID 继续单独驱动电机 (负 throttle 情况下
-        // mixer 仍会给部分电机正 duty), 必须 allOff.
-        const float scale = g_sm.failsafeThrottleScale();
-        if (scale <= 0.001f) {
-            g_motor.allOff();
-            motor_in[0] = motor_in[1] = motor_in[2] = motor_in[3] = 0.0f;
-        } else {
-            const float t_scaled = s_throttle_norm * scale;
-            Mixer::mix(t_scaled, pid_out[0], pid_out[1], pid_out[2], motor_in);
-            g_motor.write(motor_in);
-        }
+        // Quad FAILSAFE: 微型四轴失联立即彻底切断 (Drop 模式), 绝不在地面空转/堵转
+        g_motor.allOff();
+        motor_in[0] = motor_in[1] = motor_in[2] = motor_in[3] = 0.0f;
 #endif
     } else {
         // DISARMED / ARMING:
@@ -270,6 +273,24 @@ static void runLevelCalibration();   // M14+: fwd decl, body below (after buz_pl
 static void task_state_machine_100hz() {
     const FlightMode prev = g_fc.mode;
     g_fc.mode = g_sm.tick(g_fc.rx, g_imu.healthy());
+
+    // 翻车/摔倒大角度自动停机保护 (Crash / Flip Protection)
+    // 若机身倾角绝对值 > 65° 持续超过 200ms, 判定为摔倒, 立即强制 DISARM (瞬间切断电机, 防止堵转烧管)
+    static uint32_t s_crashStartMs = 0;
+    if (g_fc.mode == FlightMode::ARMED) {
+        if (fabsf(g_fc.att.roll_deg) > 65.0f || fabsf(g_fc.att.pitch_deg) > 65.0f) {
+            if (s_crashStartMs == 0) s_crashStartMs = millis();
+            else if (millis() - s_crashStartMs > 200) {
+                g_sm.forceDisarm();
+                g_fc.mode = FlightMode::DISARMED;
+                s_crashStartMs = 0;
+            }
+        } else {
+            s_crashStartMs = 0;
+        }
+    } else {
+        s_crashStartMs = 0;
+    }
 
     // 透传 arm_block 给 tx_telem (g_sm 是 static, tx_telem 不能 extern)
     g_fc.arm_block = g_sm.getLastArmBlock();
@@ -435,6 +456,11 @@ static void runLevelCalibration() {
 
     g_storage.save();
 
+    // ---- 改进 2: 顺带重新校准陀螺仪零偏 + 重置姿态解算器 ----
+    // 用户此时已将飞机平稳静止放置在地上，借此机会一键彻底消除陀螺仪漂移与历史姿态误差
+    g_imu.calibrateGyro(1000);
+    g_ahrs.reset();
+
     // ---- 阶段 4: 完成反馈. 3 次短闪 ----
     for (uint8_t i = 0; i < 6; ++i) {
         digitalWrite(Pins::LIGHT_MOS, (i & 1) ? HIGH : LOW);
@@ -557,11 +583,52 @@ void setup() {
         buz_play_blocking(BuzzerEvent::IMU_FAIL, 11);       // "piiiii" 1s 长鸣
     }
     if (imuOk) {
-        // 校准前先响完提示音, 校准期间 100% 静默 (蜂鸣器 2-4kHz 自振震动会污染陀螺零偏采样)
-        buz_play_blocking(BuzzerEvent::GYRO_CAL_START, 7);  // "pi-pi-pi" + 停 1 格
-        // 静止陀螺零偏采样 (保证板子平放). M5+: 2000 次 (~1s) 提高精度
+        // ---- 改进 1: 开机自动静止检测 (Stillness Detection) ----
+        // 允许用户从容插拔电池、整理导线并放平在起飞位置.
+        // 持续检测三轴角速度波动, 只有在桌面上连续平稳 ~800ms (波动 < 1.8°/s), 才触发校准.
+        digitalWrite(Pins::LIGHT_MOS, HIGH); // LED 常亮提示: "等待放平静止中..."
+
+        uint32_t waitStart = millis();
+        uint16_t calmTicks = 0;
+        constexpr uint16_t REQUIRED_CALM_TICKS = 16; // 16 * 50ms = 800ms 持续静止
+        constexpr float STILL_THRESH_DPS = 1.8f;      // 静止容差阈值 (远大于传感器 0.2~0.5°/s 白噪声, 远小于人手晃动)
+
+        while (calmTicks < REQUIRED_CALM_TICKS && (millis() - waitStart < 15000)) {
+            float g_min[3] = { 9999.0f,  9999.0f,  9999.0f};
+            float g_max[3] = {-9999.0f, -9999.0f, -9999.0f};
+
+            for (int k = 0; k < 5; ++k) {
+                float g[3], a[3];
+                g_imu.read(g, a);
+                for (int ax = 0; ax < 3; ++ax) {
+                    if (g[ax] < g_min[ax]) g_min[ax] = g[ax];
+                    if (g[ax] > g_max[ax]) g_max[ax] = g[ax];
+                }
+                delay(10);
+            }
+
+            bool isStill = ((g_max[0] - g_min[0]) < STILL_THRESH_DPS) &&
+                           ((g_max[1] - g_min[1]) < STILL_THRESH_DPS) &&
+                           ((g_max[2] - g_min[2]) < STILL_THRESH_DPS);
+
+            if (isStill) {
+                calmTicks++;
+            } else {
+                calmTicks = 0; // 手在动或震动中, 重置计数重新等待
+            }
+        }
+
+        // 检测到连续静止, 执行陀螺仪零偏采样 (2000 次, ~1s)
+        buz_play_blocking(BuzzerEvent::GYRO_CAL_START, 7);
         g_imu.calibrateGyro(2000);
-        buz_play_blocking(BuzzerEvent::GYRO_CAL_DONE, 2);   // "pi" 可以拿起
+        buz_play_blocking(BuzzerEvent::GYRO_CAL_DONE, 2);
+
+        // LED 快速短闪 3 次确认校准成功并熄灭
+        for (int i = 0; i < 6; ++i) {
+            digitalWrite(Pins::LIGHT_MOS, (i & 1) ? HIGH : LOW);
+            delay(80);
+        }
+        digitalWrite(Pins::LIGHT_MOS, LOW);
     }
 
     // M9: QMC5883L 磁力计 (可选). begin() 失败 → s_mag_healthy=false → Mahony 走 IMU-only.

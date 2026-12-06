@@ -7,7 +7,7 @@ Storage g_storage;
 
 namespace {
     constexpr uint16_t MAGIC = 0x8266;
-    constexpr uint8_t  VERSION = 3;   // M14+: 加 attitude_offset_roll/pitch_deg (2 × float)
+    constexpr uint8_t  VERSION = 5;   // M15: 刷新 PID (消除空中电机死区交替停转极限环大摆动), 继承水平零偏
 }
 
 uint16_t Storage::crc16(const uint8_t* data, size_t len) {
@@ -52,7 +52,7 @@ bool Storage::load() {
         return false;
     }
 
-    // V3 (当前): 完整 CRC 校验
+    // V5 (当前): 完整 CRC 校验
     if (block.version == VERSION) {
         size_t crc_offset = offsetof(PersistBlock, crc);
         uint16_t computed_crc = crc16((const uint8_t*)&block, crc_offset);
@@ -64,6 +64,19 @@ bool Storage::load() {
         g_params.attitude_offset_roll_deg  = block.attitude_offset_roll_deg;
         g_params.attitude_offset_pitch_deg = block.attitude_offset_pitch_deg;
         return true;
+    }
+
+    // V3 / V4 迁移到 V5: 刷新最新的平滑默认 PID, 同时 100% 保留用户已测好的水平零偏 (attitude_offset)
+    if (block.version == 4 || block.version == 3) {
+        size_t prev_crc_offset = offsetof(PersistBlock, crc);
+        uint16_t computed_crc = crc16((const uint8_t*)&block, prev_crc_offset);
+        if (computed_crc == block.crc) {
+            Params::loadDefaults();
+            g_params.attitude_offset_roll_deg  = block.attitude_offset_roll_deg;
+            g_params.attitude_offset_pitch_deg = block.attitude_offset_pitch_deg;
+            _needsUpgradeSave = true;
+            return true;
+        }
     }
 
     // V2 迁移: 布局 magic(2)+version(1)+frame(1)+pid(30)+rc_tuning(23)+gyro_bias(6)+crc(2) = 65B.

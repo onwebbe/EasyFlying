@@ -34,6 +34,7 @@ public:
     float   getActualRightSpeed()  const;
     bool    isCarConnected()       const;
     void    stop();
+    void    triggerBtnBPulse(uint16_t durationMs = 250);
 
 private:
     JoystickReader& _joystick;
@@ -49,6 +50,7 @@ private:
     bool     _btnA     = false;   // 新: 按钮电平采样
     bool     _btnB     = false;
     bool     _btnC     = false;   // M14+: Joy1 按入状态 (left-stick click), FC level cal 触发
+    uint32_t _btnBPulseUntil = 0; // 短按 B 触发的 250ms 脉冲 (急停/Kill Switch)
     int16_t  _lastSentLeft;
     int16_t  _lastSentRight;
     int16_t  _lastSentThrottle;   // 变化检测

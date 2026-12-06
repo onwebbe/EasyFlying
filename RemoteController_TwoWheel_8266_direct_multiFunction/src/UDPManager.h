@@ -29,6 +29,8 @@ public:
                      int16_t roll = 0, int16_t pitch = 0, int16_t yaw = 0,
                      bool btnA = false, bool btnB = false,
                      bool btnC = false);        // M14+: Joy1 按入 → FC level cal
+    void sendPidConfig(uint8_t angleP, uint8_t rateP, uint8_t rateI, uint8_t rateD);
+    void queryPidConfig();
     void clearCarData();
 
     bool isCarConnected() const { return _carConnected; }
@@ -59,6 +61,23 @@ public:
     uint8_t getFcArmBlock()   const { return _fcArmBlock; }
     int8_t  getFcRssi()       const { return _fcRssi; }         // M13: FC WiFi RSSI (dBm, 0=未知)
 
+    // 在线 PID 确认与查询 (type:"pid_ack", type:"pid_data")
+    bool    hasPidAck()       const { return _pidAckReceived; }
+    bool    isPidAckOk()      const { return _pidAckOk; }
+    bool    isPidAckArmed()   const { return _pidAckArmed; }
+    void    clearPidAck()           { _pidAckReceived = false; }
+    uint8_t getAckAngleP()    const { return _ackAngleP; }
+    uint8_t getAckRateP()     const { return _ackRateP; }
+    uint8_t getAckRateI()     const { return _ackRateI; }
+    uint8_t getAckRateD()     const { return _ackRateD; }
+
+    bool    isFcPidSynced()   const { return _fcPidSynced; }
+    bool    isFcLiveArmed()   const { return _fcLiveArmed; }
+    uint8_t getFcLiveAngleP() const { return _fcLiveAngleP; }
+    uint8_t getFcLiveRateP()  const { return _fcLiveRateP; }
+    uint8_t getFcLiveRateI()  const { return _fcLiveRateI; }
+    uint8_t getFcLiveRateD()  const { return _fcLiveRateD; }
+
 private:
     WiFiUDP _udp;
     bool    _carConnected;
@@ -70,6 +89,24 @@ private:
     bool      _carLinkLost = false;
     bool      _carUsesThrottle = false;
     DeviceRegistry* _registry;
+
+    // 在线 PID ACK & 查询字段
+    bool      _pidAckReceived = false;
+    bool      _pidAckOk       = false;
+    bool      _pidAckArmed    = false;
+    uint8_t   _ackAngleP      = 0;
+    uint8_t   _ackRateP       = 0;
+    uint8_t   _ackRateI       = 0;
+    uint8_t   _ackRateD       = 0;
+
+    // 飞控板载真实 PID
+    bool      _fcPidSynced    = false;
+    bool      _fcLiveArmed    = false;
+    uint8_t   _fcLiveAngleP   = 0;
+    uint8_t   _fcLiveRateP    = 0;
+    uint8_t   _fcLiveRateI    = 0;
+    uint8_t   _fcLiveRateD    = 0;
+    uint32_t  _lastFcPidTime  = 0;
 
     // M9+: 飞控遥测字段 (独立于小车字段, 独立超时计时器)
     uint8_t   _fcMode        = 0;

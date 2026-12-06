@@ -16,5 +16,5 @@ void RxMapping::map(const RxState& rx,
 
     throttle_norm = (float)rx.throttle_pct * (1.0f / 1000.0f);
     if (throttle_norm < 0.0f) throttle_norm = 0.0f;
-    if (throttle_norm > 1.0f) throttle_norm = 1.0f;
+    if (throttle_norm > THROTTLE_MAX_NORM) throttle_norm = THROTTLE_MAX_NORM;
 }

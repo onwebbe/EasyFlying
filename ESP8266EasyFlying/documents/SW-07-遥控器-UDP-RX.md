@@ -48,8 +48,9 @@
 | `roll` | -100..100 | 右倾 → + | 映射 ±30° angle setpoint |
 | `pitch` | -100..100 | 前俯 → + | 映射 ±30° angle setpoint |
 | `yaw` | -100..100 | 右偏 → + | 映射 ±180°/s rate setpoint (yaw 不走 angle 环) |
-| `btnA` | bool | 长按 1s → ARM | 状态机消费 |
-| `btnB` | bool | 短按 → DISARM | 状态机消费 |
+| `btnA` | bool | 遥控器 Button A: 长按 1s → ARMING/ARMED 解锁 | 状态机消费 |
+| `btnB` | bool | 遥控器 Button B: **短按 (<500ms) → DISARM (Kill Switch 急停)** (长按翻页不发送) | 状态机消费 |
+| `btnC` | bool | 遥控器 Joy1 垂直按下: 未解锁长按 3s → 触发飞控一键双校准 | 状态机消费 |
 
 ### 2.1 throttle 单边映射
 
@@ -86,15 +87,17 @@ JSON 直接取 (-100..100 for 轴, bool for btn). 遥控器端已死区.
 ## 3. RX → setpoint 映射 (`rx/rx_mapping.cpp`)
 
 ```cpp
-constexpr float RX_ROLL_MAX_DEG  = 30.0f;    // ±100 → ±30°
-constexpr float RX_PITCH_MAX_DEG = 30.0f;
-constexpr float RX_YAW_MAX_DPS   = 180.0f;   // ±100 → ±180°/s
+constexpr float RX_ROLL_MAX_DEG   = 30.0f;    // ±100 → ±30°
+constexpr float RX_PITCH_MAX_DEG  = 30.0f;
+constexpr float RX_YAW_MAX_DPS    = 180.0f;   // ±100 → ±180°/s
+constexpr float THROTTLE_MAX_NORM = 0.90f;    // 基础油门限制 90%, 预留 10% 动力余量给姿态环差动调平
 
 RxMapping::map(rx, sp_angle_rp, sp_rate_yaw, throttle_norm);
-    sp_angle_rp[0] = rx.roll  × 0.3f;         // deg (roll)
-    sp_angle_rp[1] = rx.pitch × 0.3f;         // deg (pitch)
-    sp_rate_yaw    = rx.yaw   × 1.8f;         // dps
-    throttle_norm  = rx.throttle_pct / 1000.0f;   // 0..1
+    constexpr float INV_100 = 1.0f / 100.0f; // 对齐遥控器 ±100 满量程
+    sp_angle_rp[0] = rx.roll  * INV_100 * RX_ROLL_MAX_DEG;   // deg (roll)
+    sp_angle_rp[1] = rx.pitch * INV_100 * RX_PITCH_MAX_DEG;  // deg (pitch)
+    sp_rate_yaw    = rx.yaw   * INV_100 * RX_YAW_MAX_DPS;    // dps
+    throttle_norm  = rx.throttle_pct / 1000.0f;              // 0..0.90
 ```
 
 - roll/pitch 送 Angle 外环 → Angle 产生 rate_sp → Rate 内环消 gyro
@@ -132,12 +135,12 @@ refreshLinkStatus() {
 
 ### 5.2 `tx_telem` — 10Hz 姿态遥测 (`wifi/tx_telem.cpp`, M9+)
 
-**遥控器 Page 5 "Run - Fly" 显示用的数据源**, 高频 (10Hz) 保证地平线仪跟得上手感:
+**遥控器 Page 5 "Run - Fly" 显示与地面站抓包用的数据源**, 高频 (10Hz) 广播发送:
 
 ```json
 {"type":"fc_telem","data":{
   "m":2,"r":12.3,"p":-5.1,"y":85.2,
-  "a":120,"v":80,"l":1,"b":15
+  "a":120,"v":80,"l":1,"b":15,"rs":-55,"th":750
 }}
 ```
 
@@ -149,6 +152,8 @@ refreshLinkStatus() {
 | `v` | vario_cm_s (int16) | 对 altitude 做 LPF 微分, τ≈300ms |
 | `l` | rx.linked (bool) | FC 看到遥控器链路状态 |
 | `b` | arm_block mask | 低 4bit: bit0 btnAHeld / bit1 thrSafe / bit2 imu / bit3 link, `0x0F`=满足可 ARM |
+| `rs` | WiFi.RSSI() (int8) | 飞控端测得的遥控器信号强度 (dBm) |
+| `th` | rx.throttle_pct (int16) | 当前接收到的油门千分比 (0..1000 = 0.0%..100.0%) |
 
 **可扩展**: 新字段只加不删, 旧遥控器用 `d["新字段"] | default` 零影响. 已规划 `vb` (vbat_mv), `g` (ground_speed), `s` (sat_count).
 
@@ -180,6 +185,69 @@ refreshLinkStatus() {
 - **STALE 覆盖**: 若 1.5s 未收到 fc_telem 包, 中段 (x=48..127, y=20..43) 覆盖白底黑字 `STALE`, 包括 pitch 尺中段
 - **符号对齐 SSD1306**: SSD1306 y 轴朝下, `+roll_rad` 旋转方向刚好对应 "右翼下沉"; pitch `py = pcy - pit_off` 让 `pitch+` 指针向上
 - **符号可翻**: 若实测方向反, 在 `DisplayManager::drawRunPage5_Flight()` 翻 `ang` 或 `pit_off` 符号, **绝不动 FC 端 `g_fc.att.*`** (PID/Mahony/MSP 全都依赖原值)
+
+### 5.4 电脑端地面站记录 (`tools/flight_telemetry_logger.py`)
+
+飞控向局域网广播 (`WiFi.broadcastIP()`) 发送 `fc_telem` 数据包，因此**手持遥控器与地面电脑可同时接收，互不干扰**。
+
+#### 使用方法:
+1. 电脑连接遥控器 WiFi 热点 (`RemoteController-xxxx`);
+2. 运行飞控工程自带的 Python 记录脚本:
+   ```bash
+   python3 tools/flight_telemetry_logger.py
+   ```
+3. 终端会单行实时刷新当前姿态/高度/模式/RSSI，按 `Ctrl+C` 停止记录并自动生成带时间戳的 `flight_log_YYYYMMDD_HHMMSS.csv` 文件;
+4. 可选加 `--plot` 参数，在退出记录后直接弹出 matplotlib 姿态曲线图:
+   ```bash
+   python3 tools/flight_telemetry_logger.py --plot
+   ```
+
+### 5.5 遥控器 SETTING 在线 PID 调参、确认与安全防御协议 (2026-12 增加)
+
+为实现**户外免电脑、免接串口线**的极致调参体验，遥控器在 `SETTING` 模式下提供了完整的调参闭环体系：
+- **Page 1: `SETTING 1/3 RC`**：遥控器摇杆电压与中位基准
+- **Page 2: `SETTING 2/3 EDIT`**：在线 PID 调节与下发
+- **Page 3: `FC PID CONFIRM 3/3`**：飞控板载真实 PID 与武装状态确认
+
+#### 1. 通信协议 (双向闭环)
+- **参数查询 (遥控器 → 飞控 UDP 8267 端口)**:
+  ```json
+  {"type":"get_pid"}
+  ```
+- **飞控参数与状态回复 (飞控 → 遥控器 UDP 8266 端口)**:
+  ```json
+  {"type":"pid_data","data":{"ok":1,"ap":25,"rp":45,"ri":80,"rd":38,"arm":0}}
+  ```
+  - `arm`: 0 表示处于 DISARMED 状态（允许调参）；1 表示处于武装飞行状态（严禁调参）
+- **参数下发修改 (遥控器 → 飞控 UDP 8267 端口)**:
+  ```json
+  {"type":"set_pid","data":{"ap":25,"rp":45,"ri":80,"rd":38}}
+  ```
+- **飞控修改确认回复 (飞控 → 遥控器 UDP 8266 端口)**:
+  ```json
+  {"type":"pid_ack","data":{"ok":1,"ap":25,"rp":45,"ri":80,"rd":38,"arm":0}}
+  ```
+  - 若飞控非 DISARMED 状态被触发修改，飞控将直接拒绝并回送：
+    `{"type":"pid_ack","data":{"ok":0,"err":"armed","ap":...,"rp":...,"ri":...,"rd":...,"arm":1}}`
+
+#### 2. 交互操作流程与安全保护机制
+1. 拨动硬件模式开关进入 **`SETTING` 模式**（此时电机控制切断，调参绝对安全）；
+2. **长按 B 键 ($\ge 500\text{ms}$)** 循环切换 1/3、2/3、3/3 页面；
+3. **在 Page 3 (FC PID CONFIRM 3/3) 确认飞控参数**：
+   - 切换到本页会自动向飞控发起 `get_pid` 查询；
+   - 屏幕直观展示飞控板载实际的 `Angle P`、`Rate P`、`Rate I`、`Rate D` 以及 `FC: DISARMED (OK)` 状态；
+   - **点按 A 键**：重新向飞控发送 `get_pid` 刷新；
+   - **点按 B 键**：`[ COPIED TO EDIT! ]` 一键将飞控板载真实参数拉取复制到 Page 2 调参器，作为新的修改基准；
+4. **在 Page 2 (SETTING 2/3 EDIT) 调参**：
+   - **Joy1 上下**：选择参数行（Angle P / Rate P / Rate I / Rate D / `[ SEND TO FC ]`）；
+   - **Joy2 左右**：以 $\pm 1$ 步长细调当前选中数值；**Joy2 上下**：以 $\pm 5$ 步长粗调数值；
+   - **点按 A 键**：撤销未发送修改，瞬间还原为上次生效保存的数值（`[ REVERTED OK! (A) ]`）；
+   - **★ 核心安全防御机制**：
+     - 若飞控处于 ARMED 状态，调参摇杆被自动闭锁，按 B 发送立刻提示 `[ FC ARMED: LOCKED! ]` 并拒绝下发；
+     - 在 DISARMED 正常状态下按 B 发送后，屏幕显示 `[ SENT! WAIT FC ACK ]`，**等待确认期间摇杆调参和按键重发彻底闭锁**；
+     - 飞控更新 PID 并写入 EEPROM 后回传 `pid_ack`，遥控器提示 `[ FC CONFIRMED OK! ]` 持续 2 秒并写入 LittleFS；
+     - 若 2 秒未收到回复则显示 `[ FC NO ACK / RETRY ]`，拒绝保存未确认数据。
+5. 调参完毕后随时**长按 B 键**翻页；硬件开关拨回 `RUN` 模式即可解锁起飞！
 
 ## 6. 实测故障
 

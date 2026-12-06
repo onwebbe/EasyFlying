@@ -50,31 +50,29 @@ out  = P + I + D         (限幅 ±_out_limit)
 - **D LPF 单极 EMA**: `α = dt / (RC + dt)`, RC = `1/(2π fc)`. Rate PID D 项截止 80Hz (gyro 已经做了 42Hz DLPF, 这里是叠加二阶降噪)
 - **reset()**: 清 I + D 历史, DISARM 和 ARM 瞬间都调
 
-## 4. 默认增益 (`config/default_params.h`)
+## 4. 默认增益 (`config/default_params.h`, 2026-12 实测调优)
 
 ### Rate 内环 (500Hz)
 ```cpp
-RATE_KP[3] = { 0.0025, 0.0025, 0.004  };   // roll, pitch, yaw
-RATE_KI[3] = { 0.03,   0.03,   0.03   };
-RATE_KD[3] = { 0.00008,0.00008, 0.0   };   // yaw 不加 D
+RATE_KP[3] = { 0.00278, 0.00278, 0.0036 };   // roll, pitch, yaw (BF P=50, 50, 65)
+RATE_KI[3] = { 0.030,   0.030,   0.030  };   // I 项回落平稳防晃 (BF I=80, 80, 80)
+RATE_KD[3] = { 0.00012, 0.00012, 0.0   };   // 显著加强 D 项提供强效刹车阻尼 (BF D=45, 45, 0)
 RATE_D_LPF_HZ = 80.0;
-RATE_I_LIMIT  = 0.3;        // 归一化
+RATE_I_LIMIT  = 0.30;       // 归一化积分限幅
 RATE_OUT_LIMIT= 0.5;        // 单路最终 ±0.5 (留油门和其他轴空间)
 ```
 
-**量纲**: 输入 dps error, 输出归一化 ±1.0. `0.0025 / dps` 相当于 Betaflight 显示值 **P=45** (BF 转换系数 `0.0025 / 45`).
-
-**保守值, 挂绳可直接飞**. Betaflight 常用 P=45 / I=80 / D=30 (小四轴 2-3 寸). 实飞后可能需要 P→30, D→20.
+**量纲**: 输入 dps error, 输出归一化 ±1.0. 经过实飞日志分析迭代，适度平缓 P 与 I，显著加强 D 项抗震阻尼。
 
 ### Angle 外环 (100Hz)
 ```cpp
-ANGLE_KP[2] = { 4.5, 4.5 };   // roll, pitch (yaw 不走 angle 环)
+ANGLE_KP[2] = { 2.97, 2.97 };   // roll, pitch (yaw 不走 angle 环, BF P=33)
 ANGLE_KI[2] = { 0.0, 0.0 };
 ANGLE_KD[2] = { 0.0, 0.0 };
-ANGLE_I_LIMIT = 100.0;        // dps
+ANGLE_I_LIMIT = 100.0;          // dps
 ```
 
-**量纲**: 输入 deg error, 输出 rate_sp (dps). `4.5 dps/deg` 相当于 self-level 比例, 板子倾斜 10° 要求回正率 45°/s. BF 显示值 **P=50** (系数 `4.5 / 50`).
+**量纲**: 输入 deg error, 输出 rate_sp (dps). `2.97 dps/deg` 相比过猛的 4.77 有效收敛，彻底消除了低频秋千式大摆幅过冲振荡。BF 显示值 **P=33**。
 
 I 和 D 关 (self-level 环加 I 容易 wind-up, 加 D 容易放大 Mahony 噪声).
 

@@ -7,6 +7,7 @@
 
 class DeviceRegistry;
 class JoystickReader;
+class UDPManager;
 
 enum class DisplayMode {
     RUN_MODE,
@@ -34,8 +35,9 @@ public:
     void setMode(DisplayMode mode);
     DisplayMode getMode() const;
 
-    // Run mode paging
+    // Paging
     void nextPage();
+    void nextSettingPage(); // 长按 B 键在设置模式下翻页 (1/2 RC <-> 2/2 FC PID)
     uint8_t getCurrentPage() const;
 
     // Data setters
@@ -47,6 +49,7 @@ public:
     void setCarDataFresh(bool fresh);
     void setJoystickReader(JoystickReader* reader);
     void setRegistry(DeviceRegistry* registry);
+    void setUDPManager(UDPManager* udp);
 
     // M9+: 飞控遥测 — Page 5 显示 (fresh=false 时覆盖 STALE 字样)
     // M13+: rssi = FC WiFi.RSSI() dBm, 0 表示旧 FC 无字段, Page 5 识别后不画
@@ -95,12 +98,37 @@ private:
     // Device registry reference
     DeviceRegistry* _registry;
 
+    // UDP Manager reference (for sending FC PID config)
+    UDPManager* _udpManager = nullptr;
+
     // Setting state machine
     SettingState _settingState;
     uint8_t _menuCursor;
     uint8_t _menuScrollTop;
     float   _editingValue;
     uint32_t _lastJoyNavTime;
+
+    // Setting Pages (1/3 RC, 2/3 EDIT PID, 3/3 FC PID CONFIRM)
+    enum class PidState : uint8_t {
+        IDLE = 0,
+        WAITING_ACK,    // 已向飞控发送, 等待飞控回复确认包 (锁定调参与重复发送)
+        CONFIRMED,      // 飞控确认成功修改并已存入 EEPROM
+        TIMEOUT,        // 超时未收到确认包
+        REJECTED_ARMED  // 飞控处于武装/飞行状态, 拒绝改动！
+    };
+    uint8_t   _settingPage     = 0;  // 0 = RC Joystick, 1 = FC PID Edit, 2 = FC PID Confirm
+    uint8_t   _pidCursor       = 0;  // 0=AngleP, 1=RateP, 2=RateI, 3=RateD, 4=SEND
+    PidState  _pidState        = PidState::IDLE;
+    uint32_t  _pidSentTime     = 0;
+    uint32_t  _pidStateTime    = 0;
+    uint32_t  _pidRevertedTime = 0;
+    uint32_t  _fcPidCopiedTime = 0;
+    uint32_t  _fcPidQueryTime  = 0;
+    uint32_t  _lastPidNavTime  = 0;
+    uint8_t   _savedAngleP     = 25; // 记录上次保存的有效参数，按 A 键可还原
+    uint8_t   _savedRateP      = 45;
+    uint8_t   _savedRateI      = 80;
+    uint8_t   _savedRateD      = 38;
 
     // Run mode pages
     void drawRunModePage();
@@ -113,8 +141,11 @@ private:
     // Setting mode pages
     void drawSettingModePage();
     void drawSettingDisplay();
+    void drawSettingPage2_FCPID();
+    void drawSettingPage3_FCConfirm();
     void drawSettingMenu();
     void drawSettingEditing();
+    void handlePidNav();
 
     // Menu helpers
     float getMenuItemValue(uint8_t index);

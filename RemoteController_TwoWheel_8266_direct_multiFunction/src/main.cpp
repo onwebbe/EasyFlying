@@ -65,6 +65,7 @@ void setup() {
     // OLED 显示初始化
     display.init();
     display.setJoystickReader(&joystick);
+    display.setUDPManager(&udpManager);
     display.setMode(initRunMode ? DisplayMode::RUN_MODE : DisplayMode::SETTING_MODE);
 
     Serial.println("[Main] Init complete.");
@@ -91,12 +92,30 @@ void loop() {
         // 消费可能同时产生的按钮事件
         modeManager.isButtonAPressed();
         modeManager.isButtonBPressed();
+        modeManager.isButtonBLongPressed();
     }
 
-    // Button B (GPIO12): Enter/Confirm — run mode=翻页, setting mode=进入/确认
-    if (modeManager.isButtonBPressed()) {
+    // Button B (GPIO12):
+    // 1. 长按 (>=500ms): 统一翻页！
+    //    - 运行模式: 循环翻页 (1..5 页), 绝不向飞控发送停机指令!
+    //    - 设置模式: 循环翻页 (1/2 RC 摇杆设置 <-> 2/2 飞控 PID 调参)
+    if (modeManager.isButtonBLongPressed()) {
         if (modeManager.isRunMode()) {
             display.nextPage();
+            Serial.println("[Main] Long press B (>=500ms) -> RUN Next Page");
+        } else {
+            display.nextSettingPage();
+            Serial.println("[Main] Long press B (>=500ms) -> SETTING Next Page");
+        }
+    }
+
+    // 2. 短按 (<500ms):
+    //    - 运行模式: 触发紧急停机 (Kill Switch / DISARM), 屏幕绝不误翻页!
+    //    - 设置模式: 确认 / 进入菜单 / 发送 PID
+    if (modeManager.isButtonBPressed()) {
+        if (modeManager.isRunMode()) {
+            carController.triggerBtnBPulse(250);
+            Serial.println("[Main] Short press B (<500ms) -> Emergency Disarm (Kill Switch)");
         } else {
             display.onButtonB();
         }
@@ -127,9 +146,9 @@ void loop() {
         joystick.update();
     }
 
-    // ---------- 运行模式：UDP 收发 ----------
+    // ---------- UDP 接收与运行控制 ----------
+    udpManager.update();
     if (modeManager.isRunMode()) {
-        udpManager.update();
         carController.update();
     }
 

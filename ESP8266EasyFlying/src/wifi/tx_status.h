@@ -21,6 +21,7 @@ public:
 private:
     WiFiUDP   _udp;
     uint16_t  _remotePort = 0;
+    uint8_t   _pidBroadcastCounter = 0;
 };
 
 #endif // TX_STATUS_H

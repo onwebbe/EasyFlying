@@ -33,6 +33,7 @@ public:
     float failsafeThrottleScale() const;
 
     bool pidShouldRun() const { return _mode == FlightMode::ARMED; }
+    void forceDisarm() { _enter(FlightMode::DISARMED); }
 
     // M5: 暴露给 debug_udp, 便于 J3 定位 btnA 长按不切 ARMING 问题
     uint32_t getBtnADownMs() const { return _btnADownMs; }

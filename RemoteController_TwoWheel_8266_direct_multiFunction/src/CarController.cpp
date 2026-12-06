@@ -80,7 +80,7 @@ void CarController::_processJoystickInput() {
     _pitchCmd = _joystick.getJoy2FB();     // -100..+100
     _yawCmd   = _joystick.getJoy2Turn();   // -100..+100
     _btnA = (digitalRead(Settings::PIN_BUTTON_A) == LOW);
-    _btnB = (digitalRead(Settings::PIN_BUTTON_B) == LOW);
+    _btnB = (millis() < _btnBPulseUntil);         // 短按 B 触发的急停脉冲 (长按翻页不触发)
     _btnC = _joystick.isJoy1ButtonDown();         // M14+: Joy1 按入 → FC level cal
 }
 
@@ -124,6 +124,12 @@ float CarController::getActualRightSpeed() const {
 
 bool CarController::isCarConnected() const {
     return _udp.isCarConnected();
+}
+
+void CarController::triggerBtnBPulse(uint16_t durationMs) {
+    _btnBPulseUntil = millis() + durationMs;
+    _btnB = true;
+    _sendIfChanged(); // 立即触发发送，实现 0 延迟急停！
 }
 
 void CarController::stop() {
