@@ -604,7 +604,7 @@ void DisplayManager::drawRunPage4_Joysticks() {
 //
 // 视角: **第三人称** (从飞机后方看) — 用户直接看到飞机的真实姿态.
 //   roll+  = 右翼下沉 → 飞机轮廓顺时针旋转 (SSD1306 y 轴向下, +roll_rad 刚好对应)
-//   pitch+ = 机头上仰 → 飞机轮廓向上平移 (cy_adj = cy - pit_off)
+//   FC 使用 FLU: pitch+ = 机头下俯 → 独立 pitch 尺指针向下 (py = pcy + pit_off)
 // 地平线是**固定水平参考线**, 不随 FC 旋转 — 用户靠飞机相对参考线的倾斜/偏移读姿态.
 void DisplayManager::drawRunPage5_Flight() {
     drawTitle("Run - Fly");
@@ -645,22 +645,22 @@ void DisplayManager::drawRunPage5_Flight() {
     const int16_t pcx = 51;           // 尺中轴 x
     const int16_t pcy = 34;           // 零刻度 y
     _display->drawLine(pcx, 14, pcx, 54, SSD1306_WHITE);           // 主轴
-    _display->drawLine(pcx - 2, 14, pcx + 2, 14, SSD1306_WHITE);   // +45° 顶端刻度
-    _display->drawLine(pcx - 2, 54, pcx + 2, 54, SSD1306_WHITE);   // -45° 底端刻度
-    _display->drawPixel(pcx - 1, 21, SSD1306_WHITE);               // +30°
+    _display->drawLine(pcx - 2, 14, pcx + 2, 14, SSD1306_WHITE);   // -45° 顶端刻度 (上仰)
+    _display->drawLine(pcx - 2, 54, pcx + 2, 54, SSD1306_WHITE);   // +45° 底端刻度 (下俯)
+    _display->drawPixel(pcx - 1, 21, SSD1306_WHITE);               // -30°
     _display->drawPixel(pcx + 1, 21, SSD1306_WHITE);
-    _display->drawPixel(pcx - 1, 27, SSD1306_WHITE);               // +15°
+    _display->drawPixel(pcx - 1, 27, SSD1306_WHITE);               // -15°
     _display->drawPixel(pcx + 1, 27, SSD1306_WHITE);
     _display->drawLine(pcx - 2, pcy, pcx + 2, pcy, SSD1306_WHITE); // 0° 居中粗刻度
-    _display->drawPixel(pcx - 1, 41, SSD1306_WHITE);               // -15°
+    _display->drawPixel(pcx - 1, 41, SSD1306_WHITE);               // +15°
     _display->drawPixel(pcx + 1, 41, SSD1306_WHITE);
-    _display->drawPixel(pcx - 1, 47, SSD1306_WHITE);               // -30°
+    _display->drawPixel(pcx - 1, 47, SSD1306_WHITE);               // +30°
     _display->drawPixel(pcx + 1, 47, SSD1306_WHITE);
-    // 当前 pitch: 滑动三角指针. pitch+ (机头上仰) → 指针向上 (y 减小)
+    // 当前 pitch: FLU pitch+ (机头下俯) → 指针向下 (屏幕 y 增大).
     int16_t pit_off = (int16_t)(_fcPitch * 20.0f / 45.0f);
     if (pit_off > 20)  pit_off = 20;
     if (pit_off < -20) pit_off = -20;
-    const int16_t py = pcy - pit_off;
+    const int16_t py = pcy + pit_off;
     _display->fillTriangle(pcx - 4, py - 2, pcx - 4, py + 2, pcx, py, SSD1306_WHITE);  // 左向右三角
 
     // ---- 右半 数字遥测 ----
@@ -948,7 +948,7 @@ void DisplayManager::handlePidNav() {
     if (_pidState == PidState::WAITING_ACK || fcIsArmed) return;
 
     uint32_t now = millis();
-    if (now - _lastPidNavTime < 150) return;
+    if (now - _lastPidNavTime < 180) return;
 
     // Joy1 UD: 上下移动光标 (0..4)
     float ud1 = _joystickReader->getJoy1VoltageUD();
@@ -962,21 +962,18 @@ void DisplayManager::handlePidNav() {
         _lastPidNavTime = now;
     }
 
-    // Joy2 Turn (LR): 左右细调 ±1
+    // Joy2 (Turn 左右 / FB 上下): 统一按 1 的步长调节数值 (±1)
     float lr2 = _joystickReader->getJoy2VoltageTurn();
     float mid2_lr = Settings::joy2_voltageMidTurn;
     float th2_lr = Settings::joy2_deadzoneOffsetTurn + 0.15f;
 
-    // Joy2 FB: 上下粗调 ±5
     float fb2 = _joystickReader->getJoy2VoltageFB();
     float mid2_fb = Settings::joy2_voltageMidFB;
     float th2_fb = Settings::joy2_deadzoneOffsetFB + 0.15f;
 
     int8_t step = 0;
-    if (lr2 > mid2_lr + th2_lr) step = 1;
-    else if (lr2 < mid2_lr - th2_lr) step = -1;
-    else if (fb2 > mid2_fb + th2_fb) step = 5;
-    else if (fb2 < mid2_fb - th2_fb) step = -5;
+    if (lr2 > mid2_lr + th2_lr || fb2 > mid2_fb + th2_fb) step = 1;
+    else if (lr2 < mid2_lr - th2_lr || fb2 < mid2_fb - th2_fb) step = -1;
 
     if (step != 0 && _pidCursor < 4) {
         int16_t cur = 0;

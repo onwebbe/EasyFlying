@@ -10,14 +10,14 @@
  * (类名保留 ImuMpu6050 向后兼容, 和 MagQmc5883l 下面藏着 HMC5883L 一个套路.)
  *
  * begin() 优先探 QMI8658 (国产便宜, 用户近期替换方向), 没有再 fallback MPU6050.
- * read() 内部按 _type 分发, 对外统一输出 gyro_dps / accel_g, 单位和轴系对齐 BTFL.
+ * read() 内部按 _type 分发, 对外统一输出 gyro_dps / accel_g (FLU 机体系).
  *
- * 芯片物理摆放 (MPU6050 2026-10-31 实测反推):
+ * 芯片物理摆放 (MPU6050 2026-12-09 用户确认):
  *   chip +X = 机头, chip +Y = 左翼(!非右), chip +Z = 上
- * 对 Betaflight (X=前 Y=右 Z=下 NED, pitch+ 机头抬起, roll+ 右翼下沉):
- *   roll:  ay_raw/gx_raw 自然对齐, 不翻
- *   pitch: 只翻 ax (稳态 sin(p)=-ax_fc 要求), gy 不翻
- * QMI8658 换装到相同机架相同朝向后假设摆放一致, 首飞实测再 iterate.
+ *   accel 与 gyro 均直通; 静止水平 accel ≈ (0, 0, +1g).
+ *   roll+ = 右翼下沉, pitch+ = 机头下俯, yaw+ = 俯视逆时针.
+ * Betaflight 显示坐标转换只在 MSP 出口做, 不污染姿态解算/控制轴系.
+ * QMI8658 分支也要求上述安装朝向; 其他安装需对 accel/gyro 使用同一旋转.
  */
 class ImuMpu6050 {
 public:

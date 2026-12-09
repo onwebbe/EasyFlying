@@ -61,13 +61,18 @@ float Pid::update(float setpoint, float measurement, float dt) {
     const float d_term = _kd * d_filt;
 
     float out = _kp * err + _i + d_term;
+    _last_p = _kp * err;
+    _last_d = d_term;
     if (out >  _out_limit) out =  _out_limit;
     if (out < -_out_limit) out = -_out_limit;
+    _last_output = out;
     return out;
 }
 
 void Pid::reset() {
     _i = 0;
+    _last_p = _last_d = 0;
+    _last_output = 0;
     _prev_d_filt = 0;
     _first = true;
 }

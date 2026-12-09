@@ -84,6 +84,11 @@ static void task_imu_rate_pid_500hz() {
     uint32_t dur_imu = t_after_imu - t_seg;
 
     uint32_t now = t_after_imu;
+    const uint32_t interval_us = (s_lastImuUs == 0) ? 2000 : now - s_lastImuUs;
+    g_fc.imu_sample_us = now;
+    g_fc.loop_interval_us = interval_us;
+    if (interval_us > g_fc.loop_peak_us) g_fc.loop_peak_us = interval_us;
+    if (interval_us > 4000) ++g_fc.loop_late_count;
     float dt = (s_lastImuUs == 0) ? 0.002f : (now - s_lastImuUs) * 1e-6f;
     s_lastImuUs = now;
     if (dt > 0.02f) dt = 0.002f;   // 异常长 dt 兜底
@@ -129,7 +134,10 @@ static void task_imu_rate_pid_500hz() {
     if (g_sm.pidShouldRun()) {
 #if !defined(FRAME_PLANE)
         if (s_throttle_norm <= 0.02f) {
-            // 油门摇杆归零 (地面怠速/未推油门): 强制全部电机完全停转
+            // 油门摇杆归零 (地面待机/未推油门): 强制电机完全停转
+            // ★ 防离地暴翻 (Anti-Windup): 地面待机时每帧清空 PID 积分与历史误差!
+            // 杜绝待机期间微小倾角误差导致 I 项积分饱和打顶, 确保推油门离地瞬间从零平稳起步!
+            g_pid.reset();
             g_motor.allOff();
             motor_in[0] = motor_in[1] = motor_in[2] = motor_in[3] = 0.0f;
         } else {
@@ -236,6 +244,7 @@ static void task_attitude_angle_100hz() {
 
     uint32_t now = micros();
     float dt = (s_lastAttUs == 0) ? 0.01f : (now - s_lastAttUs) * 1e-6f;
+    g_fc.attitude_sample_us = now;
     s_lastAttUs = now;
     if (dt > 0.05f) dt = 0.01f;
 
@@ -373,6 +382,7 @@ static void task_telem_tx_10hz() {
 static void task_mag_100hz() {
     if (s_mag_healthy) {
         g_mag.readBody(s_mag_body);
+        g_fc.mag_sample_us = micros();
         // 透传到 g_fc 给 MSP_RAW_IMU 读 (Configurator Setup 页磁针)
         g_fc.att.mag_body[0] = s_mag_body[0];
         g_fc.att.mag_body[1] = s_mag_body[1];
@@ -738,4 +748,5 @@ void setup() {
 
 void loop() {
     g_sched.tick();
+    g_tx_telem.drainDiagnostics(); // immediately returns unless DISARMED
 }

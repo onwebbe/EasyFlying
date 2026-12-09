@@ -47,7 +47,7 @@
 | `throttle` | **-99..+99** | 遥控器端已做死区 ±0.05V, 中位精确 0 | 中位→0 油门, 推一端 → 0..1000, 反方向视为 0 |
 | `roll` | -100..100 | 右倾 → + | 映射 ±30° angle setpoint |
 | `pitch` | -100..100 | 前俯 → + | 映射 ±30° angle setpoint |
-| `yaw` | -100..100 | 右偏 → + | 映射 ±180°/s rate setpoint (yaw 不走 angle 环) |
+| `yaw` | -100..100 | 右偏 → + | 输入边界反号为 FLU rate setpoint ±180°/s（内部左转为正） |
 | `btnA` | bool | 遥控器 Button A: 长按 1s → ARMING/ARMED 解锁 | 状态机消费 |
 | `btnB` | bool | 遥控器 Button B: **短按 (<500ms) → DISARM (Kill Switch 急停)** (长按翻页不发送) | 状态机消费 |
 | `btnC` | bool | 遥控器 Joy1 垂直按下: 未解锁长按 3s → 触发飞控一键双校准 | 状态机消费 |
@@ -96,7 +96,7 @@ RxMapping::map(rx, sp_angle_rp, sp_rate_yaw, throttle_norm);
     constexpr float INV_100 = 1.0f / 100.0f; // 对齐遥控器 ±100 满量程
     sp_angle_rp[0] = rx.roll  * INV_100 * RX_ROLL_MAX_DEG;   // deg (roll)
     sp_angle_rp[1] = rx.pitch * INV_100 * RX_PITCH_MAX_DEG;  // deg (pitch)
-    sp_rate_yaw    = rx.yaw   * INV_100 * RX_YAW_MAX_DPS;    // dps
+    sp_rate_yaw    = -rx.yaw  * INV_100 * RX_YAW_MAX_DPS;    // dps, FLU 左转为正
     throttle_norm  = rx.throttle_pct / 1000.0f;              // 0..0.90
 ```
 
@@ -147,7 +147,7 @@ refreshLinkStatus() {
 | key | 含义 | 范围/符号 |
 |---|---|---|
 | `m`   | `FlightMode` | 0=DISARMED 1=ARMING 2=ARMED 3=FAILSAFE |
-| `r/p/y` | roll/pitch/yaw (°) | **原始 FC 符号 (非 MSP_ATTITUDE 翻转)**, roll+ = 右翼下沉, pitch+ = 机头上仰 |
+| `r/p/y` | roll/pitch/yaw (°) | **原始 FC FLU 符号（非 MSP 翻转）**：roll+ = 右翼下沉，pitch+ = 机头下俯，yaw+ = 俯视逆时针。适用固件 0.3.1-FLU 起 |
 | `a` | altitude_cm (int32) | 相对 BMP180 校准点 |
 | `v` | vario_cm_s (int16) | 对 altitude 做 LPF 微分, τ≈300ms |
 | `l` | rx.linked (bool) | FC 看到遥控器链路状态 |
@@ -180,10 +180,10 @@ refreshLinkStatus() {
 **关键设计**:
 - **Roll 横线**: 过 `(cx,cy)=(26,36)` 的一条线段 ±16px, 两端 `fillCircle` 小圆点. Roll+ 右翼下沉 → 顺时针旋转
 - **固定水平参考**: 左右端两个短竖线刻度 (cx±20), 作为"地面水平"对照
-- **Pitch 尺**: 独立垂直尺 x=51, y=14..54 (40px 对应 ±45°), 滑动三角指针 `fillTriangle` 从左侧指向中轴, `py = 34 - pitch×20/45`
+- **Pitch 尺**: 独立垂直尺 x=51, y=14..54 (40px 对应 ±45°), 滑动三角指针 `fillTriangle` 从左侧指向中轴, `py = 34 + pitch×20/45`
 - **ARM/DIS 标记**: `setCursor(100, 1)` 右上角, 和标题 "Run - Fly" 留出足够间距
 - **STALE 覆盖**: 若 1.5s 未收到 fc_telem 包, 中段 (x=48..127, y=20..43) 覆盖白底黑字 `STALE`, 包括 pitch 尺中段
-- **符号对齐 SSD1306**: SSD1306 y 轴朝下, `+roll_rad` 旋转方向刚好对应 "右翼下沉"; pitch `py = pcy - pit_off` 让 `pitch+` 指针向上
+- **符号对齐 SSD1306**: SSD1306 y 轴朝下, `+roll_rad` 旋转方向对应“右翼下沉”；pitch `py = pcy + pit_off` 让正值（机头下俯）指针向下。数字 P 与 CSV 保持同号。
 - **符号可翻**: 若实测方向反, 在 `DisplayManager::drawRunPage5_Flight()` 翻 `ang` 或 `pit_off` 符号, **绝不动 FC 端 `g_fc.att.*`** (PID/Mahony/MSP 全都依赖原值)
 
 ### 5.4 电脑端地面站记录 (`tools/flight_telemetry_logger.py`)
@@ -240,7 +240,7 @@ refreshLinkStatus() {
    - **点按 B 键**：`[ COPIED TO EDIT! ]` 一键将飞控板载真实参数拉取复制到 Page 2 调参器，作为新的修改基准；
 4. **在 Page 2 (SETTING 2/3 EDIT) 调参**：
    - **Joy1 上下**：选择参数行（Angle P / Rate P / Rate I / Rate D / `[ SEND TO FC ]`）；
-   - **Joy2 左右**：以 $\pm 1$ 步长细调当前选中数值；**Joy2 上下**：以 $\pm 5$ 步长粗调数值；
+   - **Joy2 摇杆**：统一以 $\pm 1$ 精准步长微调当前选中数值；
    - **点按 A 键**：撤销未发送修改，瞬间还原为上次生效保存的数值（`[ REVERTED OK! (A) ]`）；
    - **★ 核心安全防御机制**：
      - 若飞控处于 ARMED 状态，调参摇杆被自动闭锁，按 B 发送立刻提示 `[ FC ARMED: LOCKED! ]` 并拒绝下发；

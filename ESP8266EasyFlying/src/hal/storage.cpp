@@ -7,7 +7,7 @@ Storage g_storage;
 
 namespace {
     constexpr uint16_t MAGIC = 0x8266;
-    constexpr uint8_t  VERSION = 5;   // M15: 刷新 PID (消除空中电机死区交替停转极限环大摆动), 继承水平零偏
+    constexpr uint8_t  VERSION = 7;   // FLU 轴系修复: 旧 pitch 零偏反号, V6 PID 保留
 }
 
 uint16_t Storage::crc16(const uint8_t* data, size_t len) {
@@ -36,7 +36,7 @@ void Storage::begin() {
     } else {
         _loadedFromEeprom = true;
         if (_needsUpgradeSave) {
-            // V2 迁移成功, 以 V3 布局持久化 (下次 load() 走正常路径)
+            // 迁移后以当前版本持久化, 防止下次启动重复转换 pitch 零偏.
             save();
             _needsUpgradeSave = false;
         }
@@ -44,6 +44,7 @@ void Storage::begin() {
 }
 
 bool Storage::load() {
+    _needsUpgradeSave = false;
     PersistBlock block;
     EEPROM.get(0, block);
 
@@ -52,8 +53,8 @@ bool Storage::load() {
         return false;
     }
 
-    // V5 (当前): 完整 CRC 校验
-    if (block.version == VERSION) {
+    // V7 / V6 布局相同, 保留用户 PID 和 RC 参数; V6 只转换 pitch 零偏.
+    if (block.version == VERSION || block.version == 6) {
         size_t crc_offset = offsetof(PersistBlock, crc);
         uint16_t computed_crc = crc16((const uint8_t*)&block, crc_offset);
         if (computed_crc != block.crc) {
@@ -63,17 +64,21 @@ bool Storage::load() {
         memcpy(g_params.rc_tuning, block.rc_tuning, sizeof(block.rc_tuning));
         g_params.attitude_offset_roll_deg  = block.attitude_offset_roll_deg;
         g_params.attitude_offset_pitch_deg = block.attitude_offset_pitch_deg;
+        if (block.version == 6) {
+            g_params.attitude_offset_pitch_deg = -block.attitude_offset_pitch_deg;
+            _needsUpgradeSave = true;
+        }
         return true;
     }
 
-    // V3 / V4 迁移到 V5: 刷新最新的平滑默认 PID, 同时 100% 保留用户已测好的水平零偏 (attitude_offset)
-    if (block.version == 4 || block.version == 3) {
+    // V3..V5 延续原来的默认 PID 升级策略, 水平 pitch 零偏转到新 FLU 符号.
+    if (block.version >= 3 && block.version <= 5) {
         size_t prev_crc_offset = offsetof(PersistBlock, crc);
         uint16_t computed_crc = crc16((const uint8_t*)&block, prev_crc_offset);
         if (computed_crc == block.crc) {
             Params::loadDefaults();
             g_params.attitude_offset_roll_deg  = block.attitude_offset_roll_deg;
-            g_params.attitude_offset_pitch_deg = block.attitude_offset_pitch_deg;
+            g_params.attitude_offset_pitch_deg = -block.attitude_offset_pitch_deg;
             _needsUpgradeSave = true;
             return true;
         }
@@ -98,7 +103,7 @@ bool Storage::load() {
         memcpy(g_params.rc_tuning, block.rc_tuning, sizeof(block.rc_tuning));
         g_params.attitude_offset_roll_deg  = 0.0f;
         g_params.attitude_offset_pitch_deg = 0.0f;
-        _needsUpgradeSave = true;    // begin() 收尾时 save() 升到 V3
+        _needsUpgradeSave = true;    // begin() 收尾时 save() 升到当前版本
         return true;
     }
 

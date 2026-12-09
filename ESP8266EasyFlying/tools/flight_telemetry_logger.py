@@ -1,191 +1,398 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-ESP8266 EasyFlying 飞行姿态与遥测记录工具 (Ground Station Telemetry Logger)
---------------------------------------------------------------------------
-功能:
-  1. 监听 UDP 8266 端口，实时接收飞控广播的 'fc_telem' 遥测数据包;
-  2. 终端单行动态刷新姿态仪表 (Roll, Pitch, Yaw, Alt, Vario, Mode, RSSI);
-  3. 实时追加写入带时间戳的 CSV 文件 (例如 flight_log_20261201_143000.csv);
-  4. 支持 Ctrl+C 优雅退出，并可选直接调用 matplotlib 绘制姿态曲线 (--plot 参数)。
+"""Collect EasyFlying telemetry (8266) and diagnostics (8268) into one CSV.
 
-使用步骤:
-  1. 电脑 WiFi 加入遥控器 AP (RemoteController-xxxx, 默认密码 12345678);
-  2. 运行脚本:
-       python3 tools/flight_telemetry_logger.py
-     若安装了 matplotlib 且想在退出后立即看图:
-       python3 tools/flight_telemetry_logger.py --plot
+Usage: python3 tools/flight_telemetry_logger.py [--plot]
+The computer must join the remote controller's WiFi AP. Old firmware is
+supported: unavailable diagnostics stay blank, never silently become zero.
+An adjacent .jsonl file preserves received packets, including late/duplicates.
+Diagnostics are buffered on the FC during flight. Disarm, wait 5 seconds for
+download, then Ctrl+C: the CSV is rebuilt with late diagnostic rows merged in.
 """
 
-import socket
-import json
-import csv
-import time
-import os
-import sys
 import argparse
+import csv
+import json
+import math
+import selectors
+import socket
+import struct
+import sys
+import time
+from collections import OrderedDict
+from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 DEFAULT_PORT = 8266
-
-MODE_MAP = {
-    0: "DISARMED",
-    1: "ARMING",
-    2: "ARMED",
-    3: "FAILSAFE"
+DEFAULT_DIAG_PORT = 8268
+RECORD_STRUCT = struct.Struct("<14Ii33f9h4H3Bb4B10B16s")
+MODE_MAP = {0: "DISARMED", 1: "ARMING", 2: "ARMED", 3: "FAILSAFE"}
+BASE_FIELDS = [
+    "time_s", "mode_id", "mode_name", "throttle_pct", "roll_deg",
+    "pitch_deg", "yaw_deg", "altitude_cm", "vario_cm_s", "linked",
+    "arm_block", "rssi_dbm",
+]
+SCALAR_FIELDS = {
+    "ms": "fc_time_ms", "seq": "sequence", "fw": "firmware",
+    "frame": "frame", "rx_age": "rx_age_ms", "mh": "mag_enabled",
+    "iu": "imu_sample_us", "au": "attitude_sample_us",
+    "mu": "mag_sample_us", "dt": "loop_interval_us",
+    "peak": "loop_peak_us", "late": "loop_late_count",
+    "tx": "previous_telem_tx_us", "run": "pwm_running",
+    "dx": "previous_diag_tx_us", "drop": "diag_overwritten",
+    "cp": "diag_capture_us", "dc": "diag_scheduled",
 }
 
-def main():
-    parser = argparse.ArgumentParser(description="ESP8266 EasyFlying Telemetry Logger")
-    parser.add_argument("-p", "--port", type=int, default=DEFAULT_PORT, help=f"UDP 监听端口 (默认 {DEFAULT_PORT})")
-    parser.add_argument("-o", "--output", type=str, default="", help="自定义保存的 CSV 文件路径")
-    parser.add_argument("--plot", action="store_true", help="退出记录后自动调用 matplotlib 绘制 Roll/Pitch 曲线")
-    args = parser.parse_args()
+# Wire integer scale and offset: decoded = (wire - offset) / scale.
+VECTOR_FIELDS = {
+    "rx": ([f"rx_{axis}" for axis in ("roll", "pitch", "yaw")], 1, 0),
+    "gyro": ([f"gyro_{axis}_dps" for axis in "xyz"], 10, 0),
+    "acc": ([f"accel_{axis}_g" for axis in "xyz"], 1000, 0),
+    "mag": ([f"mag_{axis}_raw" for axis in "xyz"], 1, 0),
+    "sa": (["setpoint_roll_deg", "setpoint_pitch_deg"], 10, 0),
+    "sr": ([f"setpoint_{a}_dps" for a in ("roll", "pitch", "yaw")], 10, 0),
+    "po": ([f"pid_out_{a}" for a in ("roll", "pitch", "yaw")], 10000, 0),
+    "pp": ([f"pid_p_{a}" for a in ("roll", "pitch", "yaw")], 10000, 0),
+    "pi": ([f"pid_i_{a}" for a in ("roll", "pitch", "yaw")], 10000, 0),
+    "pd": ([f"pid_d_{a}" for a in ("roll", "pitch", "yaw")], 10000, 0),
+    "motor": ([f"motor_{i}_mix" for i in range(1, 5)], 1000, 1000),
+    "duty": ([f"motor_{i}_duty_1023" for i in range(1, 5)], 1, 0),
+    "off": (["offset_roll_deg", "offset_pitch_deg"], 100, 0),
+    "cfg": (["pid_angle_p_disp"] + [
+        f"pid_{axis}_{term}_disp"
+        for axis in ("roll", "pitch", "yaw") for term in ("p", "i", "d")
+    ], 1, 0),
+    "lim": (["rate_i_limit", "rate_out_limit"], 10000, 0),
+}
+FIELDS = BASE_FIELDS + ["source_ip", "diag_present"]
+FIELDS += list(SCALAR_FIELDS.values())
+FIELDS += [name for names, _, _ in VECTOR_FIELDS.values() for name in names]
+NATIVE_VECTORS = {"gyro", "acc", "mag", "sa", "sr", "po", "pp", "pi",
+                  "pd", "off", "lim"}
 
-    # 1. 建立 UDP Socket
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    # 允许地址与端口复用
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    if hasattr(socket, "SO_REUSEPORT"):
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        except Exception:
-            pass
 
+def decode_record(raw: bytes) -> dict:
+    """Decode the fixed 252-byte little-endian FC record (schema EFD2)."""
+    if len(raw) != RECORD_STRUCT.size or raw[:4] != b"EFD2":
+        raise ValueError("invalid diagnostic record size/magic")
+    values = iter(RECORD_STRUCT.unpack(raw))
+    headers = ("magic", "ms", "seq", "iu", "au", "mu", "dt", "peak",
+               "late", "tx", "dx", "drop", "rx_age", "cp", "a")
+    data = dict(zip(headers, (next(values) for _ in headers)))
+    for key, size in (("att", 3), ("gyro", 3), ("acc", 3), ("mag", 3),
+                      ("sa", 2), ("sr", 3), ("po", 3), ("pp", 3),
+                      ("pi", 3), ("pd", 3), ("off", 2), ("lim", 2)):
+        vector = [next(values) for _ in range(size)]
+        data[key] = [v if math.isfinite(v) else None for v in vector]
+    data["r"], data["p"], data["y"] = data.pop("att")
+    data["v"], data["th"] = next(values), next(values)
+    for key, size in (("rx", 3), ("motor", 4), ("duty", 4)):
+        data[key] = [next(values) for _ in range(size)]
+    for key in ("m", "l", "b", "rs", "mh", "run", "frame", "reserved"):
+        data[key] = next(values)
+    data["cfg"] = [next(values) for _ in range(10)]
+    data["fw"] = next(values).split(b"\0", 1)[0].decode("ascii")
+    data["frame"] = {0: "quad", 1: "plane"}.get(data["frame"], "unknown")
+    data.update(dv=2, dc=1)
+    return {"type": "fc_diag", "data": data}
+
+
+def scaled(value: Any, scale: float = 1, offset: float = 0) -> Any:
+    """Decode a finite numeric field; missing/invalid values remain blank."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return ""
+    if not math.isfinite(value):
+        return ""
+    return (value - offset) / scale
+
+
+def make_row(data: dict, source: str, received: float) -> dict:
+    """Flatten schema v1 without conflating missing values and real zeros."""
+    row = dict.fromkeys(FIELDS, "")
+    mode = data.get("m", "")
+    if not isinstance(mode, int):
+        mode = ""
+    row.update(time_s=f"{received:.3f}", mode_id=mode, source_ip=source,
+               mode_name=MODE_MAP.get(mode, f"UNKNOWN({mode})"),
+               throttle_pct=scaled(data.get("th"), 10),
+               diag_present=int(data.get("dv") in (1, 2)))
+    for key, column in {
+        "r": "roll_deg", "p": "pitch_deg", "y": "yaw_deg",
+        "a": "altitude_cm", "v": "vario_cm_s", "l": "linked",
+        "b": "arm_block", "rs": "rssi_dbm",
+    }.items():
+        row[column] = scaled(data.get(key))
+    for key, column in SCALAR_FIELDS.items():
+        value = data.get(key)
+        row[column] = value if isinstance(value, str) else scaled(value)
+    for key, (columns, scale, offset) in VECTOR_FIELDS.items():
+        if data.get("dv") == 2 and key in NATIVE_VECTORS:
+            scale = 1
+        values = data.get(key)
+        if not isinstance(values, list) or len(values) != len(columns):
+            continue
+        for column, value in zip(columns, values):
+            row[column] = scaled(value, scale, offset)
+    return row
+
+
+@dataclass
+class PendingFrame:
+    data: dict
+    source: str
+    received: float
+    deadline: float
+    diagnostic: bool
+
+
+class FrameCollector:
+    """Prefer self-contained diagnostics; fall back after bounded UDP delay.
+
+    Pair by (source IP, sequence, FC timestamp), not computer receive time.
+    Keep recent completed keys to suppress duplicates and late base packets.
+    Late diagnostic packets are still available in the raw JSONL capture.
+    """
+
+    def __init__(self, wait_s: float = 0.5, max_pending: int = 64) -> None:
+        self.wait_s = wait_s
+        self.max_pending = max_pending
+        self.pending: OrderedDict[tuple, PendingFrame] = OrderedDict()
+        self.completed: OrderedDict[tuple, None] = OrderedDict()
+
+    def accept(self, payload: dict, source: str, now: float) -> list[dict]:
+        kind, data = payload.get("type"), payload.get("data")
+        if kind not in ("fc_telem", "fc_diag") or not isinstance(data, dict):
+            return []
+        diagnostic = kind == "fc_diag"
+        if diagnostic and data.get("dv") not in (1, 2):
+            return []
+        seq, stamp = data.get("seq"), data.get("ms")
+        if not isinstance(seq, int) or not isinstance(stamp, int):
+            return [] if diagnostic else [make_row(data, source, now)]
+        key = (source, seq, stamp)
+        if key in self.completed:
+            return self.flush(now)
+        if key not in self.pending:
+            self.pending[key] = PendingFrame(
+                data.copy(), source, now, now + self.wait_s, diagnostic,
+            )
+        elif diagnostic:
+            self.pending[key].data = data.copy()
+            self.pending[key].diagnostic = True
+        return self.flush(now)
+
+    def flush(self, now: float, force: bool = False) -> list[dict]:
+        rows = []
+        while self.pending:
+            key = next(iter(self.pending))
+            frame = self.pending[key]
+            ready = force or frame.diagnostic or now >= frame.deadline
+            if not ready and len(self.pending) <= self.max_pending:
+                break
+            self.pending.pop(key)
+            rows.append(make_row(frame.data, frame.source, frame.received))
+            self.completed[key] = None
+            if len(self.completed) > 256:
+                self.completed.popitem(last=False)
+        return rows
+
+
+def open_receiver(port: int) -> socket.socket:
+    """Create a nonblocking UDP listener, closing it if bind fails."""
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock.bind(("0.0.0.0", args.port))
-    except Exception as e:
-        print(f"[错误] 绑定 UDP 端口 {args.port} 失败: {e}")
-        print("请检查端口是否被占用，或者是否有网络权限。")
-        return
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                receiver.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        receiver.bind(("0.0.0.0", port))
+        receiver.setblocking(False)
+    except OSError:
+        receiver.close()
+        raise
+    return receiver
 
-    # 2. 准备输出文件
-    if args.output:
-        csv_filename = args.output
-    else:
-        start_time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        csv_filename = f"flight_log_{start_time_str}.csv"
 
-    # 如果有上级目录自动创建
-    out_dir = os.path.dirname(csv_filename)
-    if out_dir and not os.path.exists(out_dir):
-        os.makedirs(out_dir, exist_ok=True)
+def write_rows(writer: Any, stream: Any, rows: list[dict]) -> tuple[int, int]:
+    """Write paired rows and display whether diagnostics are present."""
+    if not rows:
+        return 0, 0
+    writer.writerows(rows)
+    stream.flush()
+    row = rows[-1]
+    print(f"\r[{row['time_s']}s] {row['mode_name']} "
+          f"Thr={row['throttle_pct']}% R={row['roll_deg']} "
+          f"P={row['pitch_deg']} Y={row['yaw_deg']} "
+          f"DIAG={'OK' if row['diag_present'] else 'BUFFERED/WAIT'}        ",
+          end="", flush=True)
+    return len(rows), sum(row["diag_present"] for row in rows)
 
-    fields = [
-        "time_s", "mode_id", "mode_name", "throttle_pct",
-        "roll_deg", "pitch_deg", "yaw_deg",
-        "altitude_cm", "vario_cm_s",
-        "linked", "arm_block", "rssi_dbm"
-    ]
 
-    print("=" * 70)
-    print("   ✈️  ESP8266 EasyFlying 飞行姿态地面站记录工具")
-    print(f"   📡 监听端口: {args.port} (UDP 广播)")
-    print(f"   💾 保存路径: {csv_filename}")
-    print("   📶 请确保电脑已连接到遥控器 WiFi 热点 (RemoteController-xxxx)")
-    print("   🛑 随时按 Ctrl + C 停止记录并生成汇总")
-    print("=" * 70)
+def receive_packet(receiver: socket.socket) -> tuple[dict, str] | None:
+    """Ignore unrelated status/ack packets and malformed datagrams."""
+    try:
+        raw, address = receiver.recvfrom(4096)
+    except BlockingIOError:
+        return None
+    try:
+        payload = (decode_record(raw) if raw[:4] == b"EFD2"
+                   else json.loads(raw.decode("utf-8")))
+    except (UnicodeDecodeError, ValueError, struct.error):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("type") not in ("fc_telem", "fc_diag"):
+        return None
+    return payload, address[0]
 
-    packet_count = 0
-    start_epoch = None
 
-    with open(csv_filename, mode='w', newline='', encoding='utf-8') as f:
-        writer = csv.writer(f)
-        writer.writerow(fields)
-        f.flush()
+def finalize_csv(raw_path: Path, csv_path: Path) -> tuple[int, int, int]:
+    """Merge delayed downloads, retaining the original receive time per row.
 
-        try:
-            while True:
-                data, addr = sock.recvfrom(1024)
-                if start_epoch is None:
-                    start_epoch = time.time()
-                now_rel = time.time() - start_epoch
-
-                try:
-                    payload = json.loads(data.decode('utf-8', errors='ignore'))
-                except json.JSONDecodeError:
-                    continue
-
-                if payload.get("type") != "fc_telem":
-                    continue
-
-                d = payload.get("data", {})
-                mode_id = d.get("m", 0)
-                mode_name = MODE_MAP.get(mode_id, f"UNKNOWN({mode_id})")
-                thr_raw = d.get("th", 0)
-                thr_pct = thr_raw / 10.0  # 0..1000 -> 0.0..100.0%
-                roll = float(d.get("r", 0.0))
-                pitch = float(d.get("p", 0.0))
-                yaw = float(d.get("y", 0.0))
-                alt = int(d.get("a", 0))
-                vario = int(d.get("v", 0))
-                linked = int(d.get("l", 0))
-                arm_block = int(d.get("b", 0))
-                rssi = int(d.get("rs", 0))
-
-                # 写入 CSV 并刷新
-                writer.writerow([
-                    f"{now_rel:.3f}", mode_id, mode_name, f"{thr_pct:.1f}",
-                    f"{roll:.2f}", f"{pitch:.2f}", f"{yaw:.2f}",
-                    alt, vario, linked, arm_block, rssi
-                ])
-                f.flush()
-
-                packet_count += 1
-
-                # 控制台动态单行刷新
-                status_color = "\033[92m" if mode_id == 2 else "\033[93m"  # ARMED 绿色, 其它黄色
-                reset_color = "\033[0m"
-
-                sys.stdout.write(
-                    f"\r[{now_rel:6.1f}s] 包数:{packet_count:5d} | "
-                    f"状态:{status_color}{mode_name:<8}{reset_color} | "
-                    f"Thr:{thr_pct:5.1f}% | "
-                    f"Roll:{roll:5.1f}° | Pitch:{pitch:5.1f}° | Yaw:{yaw:5.1f}° | "
-                    f"Alt:{alt:4d}cm | RSSI:{rssi:3d}dBm"
+    The raw JSONL is durable throughout recording. Rebuild from it on Ctrl+C
+    so a diagnostic arriving seconds after its base packet is never discarded.
+    Preserve first-seen order; use fc_time_ms for flight timing/plots.
+    """
+    records = OrderedDict()
+    with raw_path.open(encoding="utf-8") as stream:
+        for index, line in enumerate(stream):
+            item = json.loads(line)
+            packet, source = item["packet"], item["source_ip"]
+            data = packet.get("data")
+            if not isinstance(data, dict):
+                continue
+            diagnostic = packet["type"] == "fc_diag"
+            if diagnostic and data.get("dv") not in (1, 2):
+                continue
+            key = (source, data.get("seq"), data.get("ms"))
+            if not all(isinstance(value, int) for value in key[1:]):
+                key = (source, "legacy", index)
+            if key not in records:
+                records[key] = PendingFrame(
+                    data, source, item["time_s"], 0, diagnostic,
                 )
-                sys.stdout.flush()
+            elif diagnostic:
+                records[key].data = data
+                records[key].diagnostic = True
+    rows = [make_row(r.data, r.source, r.received) for r in records.values()]
+    with csv_path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    return (len(rows), sum(row["diag_present"] for row in rows),
+            sum(row["diag_scheduled"] == 1 for row in rows))
 
-        except KeyboardInterrupt:
-            total_dur = (time.time() - start_epoch) if start_epoch else 0.0
-            avg_rate = (packet_count / total_dur) if total_dur > 0 else 0.0
-            print("\n" + "=" * 70)
-            print("   ✅ 记录已停止！")
-            print(f"   ⏱️  总时长: {total_dur:.1f} 秒 | 接收数据包: {packet_count} 帧 | 平均频率: {avg_rate:.1f} Hz")
-            print(f"   📁 文件已保存至: {os.path.abspath(csv_filename)}")
-            print("=" * 70)
-        finally:
-            sock.close()
 
-    # 可选绘图
-    if args.plot and packet_count > 0:
-        try:
-            import pandas as pd
-            import matplotlib.pyplot as plt
+def capture(selector: Any, csv_stream: Any, raw_stream: Any) -> tuple[int, int]:
+    """Capture until Ctrl+C, flushing pending base packets on shutdown."""
+    writer = csv.DictWriter(csv_stream, fieldnames=FIELDS)
+    writer.writeheader()
+    csv_stream.flush()
+    collector = FrameCollector()
+    start = None
+    count = diagnostics = 0
+    try:
+        while True:
+            for key, _ in selector.select(timeout=0.1):
+                packet = receive_packet(key.fileobj)
+                if packet is None:
+                    continue
+                payload, source = packet
+                if start is None:
+                    start = time.monotonic()
+                now = time.monotonic() - start
+                raw_stream.write(json.dumps({
+                    "time_s": now, "source_ip": source, "packet": payload,
+                }, ensure_ascii=False) + "\n")
+                raw_stream.flush()
+                rows = collector.accept(payload, source, now)
+                added, detailed = write_rows(writer, csv_stream, rows)
+                count += added
+                diagnostics += detailed
+            now = time.monotonic() - start if start is not None else 0
+            added, detailed = write_rows(
+                writer, csv_stream, collector.flush(now),
+            )
+            count += added
+            diagnostics += detailed
+    except KeyboardInterrupt:
+        added, detailed = write_rows(
+            writer, csv_stream, collector.flush(0, force=True),
+        )
+        return count + added, diagnostics + detailed
 
-            df = pd.read_csv(csv_filename)
-            plt.figure(figsize=(10, 6))
-            plt.subplot(2, 1, 1)
-            plt.plot(df["time_s"], df["roll_deg"], label="Roll (°)", color="blue")
-            plt.plot(df["time_s"], df["pitch_deg"], label="Pitch (°)", color="red")
-            plt.title("Flight Attitude (Roll / Pitch)")
-            plt.xlabel("Time (s)")
-            plt.ylabel("Angle (deg)")
-            plt.grid(True)
-            plt.legend()
 
-            plt.subplot(2, 1, 2)
-            plt.plot(df["time_s"], df["yaw_deg"], label="Yaw (°)", color="green")
-            plt.plot(df["time_s"], df["altitude_cm"], label="Altitude (cm)", color="purple")
-            plt.title("Yaw & Altitude")
-            plt.xlabel("Time (s)")
-            plt.grid(True)
-            plt.legend()
+def plot_csv(path: Path) -> None:
+    """Plot attitude using FC time when available, receive time otherwise."""
+    try:
+        import matplotlib.pyplot as plt
+        import pandas as pd
+    except ImportError:
+        print("绘图需要 pandas 和 matplotlib。")
+        return
+    frame = pd.read_csv(path)
+    if frame.empty:
+        return
+    x = frame["time_s"]
+    if frame["fc_time_ms"].notna().all():
+        x = (frame["fc_time_ms"] - frame["fc_time_ms"].iloc[0]) / 1000
+    _, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
+    for name in ("roll_deg", "pitch_deg", "yaw_deg"):
+        axes[0].plot(x, frame[name], label=name)
+    axes[1].plot(x, frame["throttle_pct"], label="throttle_pct")
+    for axis in axes:
+        axis.grid(True)
+        axis.legend()
+    axes[1].set_xlabel("Time (s)")
+    plt.tight_layout()
+    plt.show()
 
-            plt.tight_layout()
-            plt.show()
-        except ImportError:
-            print("[提示] 未安装 pandas 或 matplotlib，跳过画图。可通过 pip install pandas matplotlib 安装。")
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-p", "--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--diag-port", type=int, default=DEFAULT_DIAG_PORT)
+    parser.add_argument("-o", "--output", default="")
+    parser.add_argument("--plot", action="store_true")
+    args = parser.parse_args()
+    if args.port == args.diag_port:
+        parser.error("基础遥测与诊断端口必须不同")
+    if not all(1 <= port <= 65535 for port in (args.port, args.diag_port)):
+        parser.error("UDP 端口必须在 1..65535 内")
+    name = args.output or datetime.now().strftime("flight_log_%Y%m%d_%H%M%S.csv")
+    path = Path(name)
+    raw_path = path.with_name(path.stem + "_raw.jsonl")
+    if path.resolve() == raw_path.resolve():
+        parser.error("输出文件名与原始数据文件名冲突")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with ExitStack() as stack:
+            selector = stack.enter_context(selectors.DefaultSelector())
+            for port in (args.port, args.diag_port):
+                receiver = stack.enter_context(open_receiver(port))
+                selector.register(receiver, selectors.EVENT_READ)
+            stream = stack.enter_context(path.open("w", newline="", encoding="utf-8"))
+            raw_stream = stack.enter_context(raw_path.open("w", encoding="utf-8"))
+            print(f"监听 UDP {args.port}/{args.diag_port}；Ctrl+C 停止")
+            print(f"CSV: {path.resolve()}\n原始包: {raw_path.resolve()}")
+            print("结束测试后先解除武装，等待约 5 秒回传，再 Ctrl+C 合并 CSV。")
+            capture(selector, stream, raw_stream)
+        count, diagnostics, scheduled = finalize_csv(raw_path, path)
+    except OSError as error:
+        print(f"\n记录失败: {error}", file=sys.stderr)
+        return 1
+    print(f"\n已保存 {count} 帧；诊断 {diagnostics}/{scheduled} 帧。")
+    if count and not diagnostics:
+        print("未收到诊断包：请确认飞控已解除武装、运行 0.3.2-diag，"
+              "并允许 UDP 8268。")
+    if args.plot:
+        plot_csv(path)
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

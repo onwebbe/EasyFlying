@@ -13,6 +13,7 @@ void MotorPwm::begin() {
     digitalWrite(PIN_M2, LOW);
     digitalWrite(PIN_M3, LOW);
     digitalWrite(PIN_M4, LOW);
+    for (uint8_t i = 0; i < 4; ++i) _duty[i] = 0;
     _running = false;
 }
 
@@ -31,10 +32,10 @@ void MotorPwm::startPwm() {
 void MotorPwm::stopPwm() {
     if (!_running) return;
     // 先把 duty 写 0 让 ISR 停止向 pin toggle, 再切回 digital LOW.
-    analogWrite(PIN_M1, 0);
-    analogWrite(PIN_M2, 0);
-    analogWrite(PIN_M3, 0);
-    analogWrite(PIN_M4, 0);
+    writePin(PIN_M1, 0);
+    writePin(PIN_M2, 0);
+    writePin(PIN_M3, 0);
+    writePin(PIN_M4, 0);
     // ESP8266 Arduino core: pin 设为 OUTPUT + digitalWrite LOW 等效于 "停 PWM".
     // 不调 pinMode 反转, 保持 OUTPUT; digitalWrite 会覆盖 PWM 周期.
     digitalWrite(PIN_M1, LOW);
@@ -73,6 +74,10 @@ uint16_t MotorPwm::mapServo(float in) {
 
 void MotorPwm::writePin(uint8_t pin, uint16_t duty) {
     analogWrite(pin, duty);
+    if (pin == PIN_M1) _duty[0] = duty;
+    else if (pin == PIN_M2) _duty[1] = duty;
+    else if (pin == PIN_M3) _duty[2] = duty;
+    else if (pin == PIN_M4) _duty[3] = duty;
 }
 
 void MotorPwm::write(const float in[4]) {

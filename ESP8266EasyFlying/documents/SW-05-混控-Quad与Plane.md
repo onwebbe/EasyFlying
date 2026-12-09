@@ -30,27 +30,26 @@ namespace Mixer {
 
 ### 2.2 混控矩阵
 
+内部使用 **FLU 右手机体系：X 向前、Y 向左、Z 向上**，与 MPU6050 安装方向一致。加速度与陀螺统一在此坐标系内。2026-12-09 修复了旧版 pitch 矩阵与此轴系反向的问题。
+
 | 控制 | 几何意义 | 对电机的作用 |
 |---|---|---|
 | throttle | 整体升力 | 四个都加 |
 | roll (+) | 右滚 (右翼下沉) | 左侧 M2, M3 加, 右侧 M1, M4 减 |
 | pitch (+) | 前俯 (机头下沉) | 后面 M3, M4 加 (后面抬起), 前面 M1, M2 减 |
-| yaw (+) | 机头顺时针 (俯视) | CW 电机 (M2, M4) 加 → 反扭使机身 CCW... 等等 |
+| yaw (+) | 机头逆时针 (俯视) | CW 电机 (M2, M4) 加，CCW 电机 (M1, M3) 减，机身受逆时针反扭矩 |
 
-**yaw 反扭矩方向**: CW 电机加 → 电机对机身施加 **CCW** 反扭矩 (牛三)... 但 Betaflight 定义 yaw(+) 是机头 CW. 所以:
-- yaw(+) → 需要机身 CW 旋转 → 需要 CCW 反扭矩? 不, 相反, **CCW 电机加**才会给机身 CW 反扭.
+**yaw 反扭矩方向**：CW 电机加速产生机身 CCW 反扭矩，恰好是内部 FLU 正 yaw。遥控器协议的“右转为正”在 `rx_mapping.cpp` 输入边界反号；MSP 显示也在出口做坐标转换。
 
 **代码**:
 ```cpp
-out[0] = throttle - roll + pitch - yaw;   // M1 前右 CCW
-out[1] = throttle + roll + pitch + yaw;   // M2 前左 CW
-out[2] = throttle + roll - pitch - yaw;   // M3 后左 CCW
-out[3] = throttle - roll - pitch + yaw;   // M4 后右 CW
+out[0] = throttle - roll - pitch - yaw;   // M1 前右 CCW
+out[1] = throttle + roll - pitch + yaw;   // M2 前左 CW
+out[2] = throttle + roll + pitch - yaw;   // M3 后左 CCW
+out[3] = throttle - roll + pitch + yaw;   // M4 后右 CW
 ```
 
-yaw(+) 的作用: M1 (CCW) 减, M2 (CW) 加, M3 (CCW) 减, M4 (CW) 加 → CW 加 CCW 减, 机身受 **CCW 反扭矩** → 机身 CW 转.
-
-嗯确认: 代码里 M1/M3 (CCW) 配 `-yaw`, M2/M4 (CW) 配 `+yaw`. yaw(+) → CW 加 → CCW 反扭矩 → 机身 CW. 对的.
+**俯仰负反馈示例**：机头下俯时 pitch/gyro_y 为正；中位摇杆使 PID 给负 pitch 输出；前侧 M1/M2 相对增大、后侧 M3/M4 相对减小，产生抬头力矩。核对实机时应先拆桨，并确认电机编号确实与上图一致。
 
 ### 2.3 动态防削顶与饱和保护 (AirMode Dynamic Shift)
 

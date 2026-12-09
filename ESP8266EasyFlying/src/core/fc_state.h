@@ -6,6 +6,7 @@
 enum class FlightMode : uint8_t { DISARMED, ARMING, ARMED, FAILSAFE };
 
 struct AttitudeState {
+    // FLU: X 前、Y 左、Z 上; roll+ 右倾, pitch+ 下俯, yaw+ 俯视逆时针.
     float q0 = 1, q1 = 0, q2 = 0, q3 = 0;
     float roll_deg = 0, pitch_deg = 0, yaw_deg = 0;
     float gyro_dps[3]  = {0, 0, 0};
@@ -44,8 +45,18 @@ struct FcState {
     float setpoint_rate[3]  = {0, 0, 0};
     float setpoint_angle[3] = {0, 0, 0};
     float pid_out[3]        = {0, 0, 0};
+    // 只在 5Hz 诊断快照副本中填入, 避免 500Hz 控制环每帧复制分项.
+    float pid_p[3]          = {0, 0, 0};
+    float pid_i[3]          = {0, 0, 0};
+    float pid_d[3]          = {0, 0, 0};
     int16_t motor_pwm[4]    = {0, 0, 0, 0};
     uint16_t loop_time_us   = 0;
+    uint32_t imu_sample_us  = 0;
+    uint32_t attitude_sample_us = 0;
+    uint32_t mag_sample_us  = 0;
+    uint32_t loop_interval_us = 0;   // 真实间隔, 未经 dt>20ms 的兜底截断
+    uint32_t loop_peak_us   = 0;     // 自上次遥测以来最大间隔
+    uint32_t loop_late_count = 0;   // 累计间隔 >4ms 次数 (名义周期 2ms)
     uint16_t vbat_mv        = 0;   // M5: 保留 0. 当前 HW 没 VBAT ADC 分压 (HW-04:131),
                                    // 需 HW 加 100k/47k 分压到 A0 之后才能实装.
                                    // 占位让 MSP_ANALOG / BF Configurator 不报错.

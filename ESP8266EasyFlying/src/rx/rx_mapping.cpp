@@ -12,7 +12,8 @@ void RxMapping::map(const RxState& rx,
 
     sp_angle_rp[0] = (float)rx.roll  * INV_100 * RX_ROLL_MAX_DEG;
     sp_angle_rp[1] = (float)rx.pitch * INV_100 * RX_PITCH_MAX_DEG;
-    sp_rate_yaw    = (float)rx.yaw   * INV_100 * RX_YAW_MAX_DPS;
+    // UDP yaw+ = 向右 (俯视顺时针), FLU gyro_z+ = 向左, 在输入边界转换.
+    sp_rate_yaw    = -(float)rx.yaw  * INV_100 * RX_YAW_MAX_DPS;
 
     throttle_norm = (float)rx.throttle_pct * (1.0f / 1000.0f);
     if (throttle_norm < 0.0f) throttle_norm = 0.0f;

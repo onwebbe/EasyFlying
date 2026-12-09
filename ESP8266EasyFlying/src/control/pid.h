@@ -24,6 +24,9 @@ public:
     void  reset();
 
     float getIntegral() const { return _i; }
+    float getProportional() const { return _last_p; }
+    float getDerivative() const { return _last_d; }
+    float getOutput() const { return _last_output; }
 
 private:
     float _kp = 0, _ki = 0, _kd = 0;
@@ -32,6 +35,8 @@ private:
     bool  _d_on_meas = true;
 
     float _i = 0;
+    float _last_p = 0, _last_d = 0;             // 本次 update 的诊断分项
+    float _last_output = 0;
     float _prev_meas = 0;
     float _prev_err  = 0;
     float _prev_d_filt = 0;

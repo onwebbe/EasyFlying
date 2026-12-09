@@ -1,8 +1,13 @@
 #include "tx_telem.h"
 #include "../core/fc_state.h"
+#include "../hal/motor_pwm.h"
+#include "../control/cascade.h"
+#include "../telemetry/flight_frame.h"
 #include <ESP8266WiFi.h>
 
 TxTelem g_tx_telem;
+extern MotorPwm g_motor;
+extern Cascade g_pid;
 
 void TxTelem::begin(uint16_t remotePort) {
     _remotePort = remotePort;
@@ -19,27 +24,63 @@ void TxTelem::tick() {
     }
     if (target == IPAddress(0, 0, 0, 0)) return;
 
-    // 一包 ~90B, buf 128 够用. 单字母 key 省 ArduinoJson 解析开销.
-    // 符号说明: r/p/y 直接发 FC 内部 g_fc.att.* 原值, 不做 MSP_ATTITUDE 式翻转.
-    // 遥控器 drawPage5_Flight() 自己按 "roll+ 右端下 / pitch+ 地平线向下" 画,
-    // 和 BTFL Configurator 的立方体渲染反向无关 — 别混了.
-    // M13: rs = WiFi.RSSI() (int8 dBm), 遥控器 Page 5 底行显示, 失联预警.
-    //      10Hz 读 WiFi 底层 wifi_get_rssi() 寄存器读取 <10μs, 对 PID 无影响.
-    char buf[144];
-    int len = snprintf(buf, sizeof(buf),
-        "{\"type\":\"fc_telem\",\"data\":{"
-        "\"m\":%u,\"r\":%.1f,\"p\":%.1f,\"y\":%.1f,"
-        "\"a\":%ld,\"v\":%d,\"l\":%u,\"b\":%u,\"rs\":%d,\"th\":%d}}",
-        (unsigned)g_fc.mode,
-        g_fc.att.roll_deg, g_fc.att.pitch_deg, g_fc.att.yaw_deg,
-        (long)g_fc.baro.altitude_cm, (int)g_fc.baro.vario_cm_s,
-        g_fc.rx.linked ? 1u : 0u,
-        (unsigned)g_fc.arm_block,
-        (int)WiFi.RSSI(),
-        (int)g_fc.rx.throttle_pct);
-    if (len <= 0) return;
+    const uint32_t start_us = micros();
+    // 两个端口使用同一不可变快照; 不在 500Hz 控制任务中格式化/发送 UDP.
+    const bool capture_due = (_sequence % 2 == 0); // 10Hz basic, 5Hz diagnostics
+    FlightTelemetry::Snapshot snapshot = {
+        g_fc, g_params, millis(), _sequence++, _previousTxUs,
+        WiFi.RSSI(), g_motor.isPwmRunning(),
+        {g_motor.duty(0), g_motor.duty(1), g_motor.duty(2), g_motor.duty(3)}, capture_due
+    };
+    if (capture_due) {
+        const uint32_t capture_start = micros();
+        for (uint8_t axis = 0; axis < 3; ++axis) {
+            const auto& pid = g_pid.rateAxis(axis);
+            snapshot.fc.pid_p[axis] = pid.getProportional();
+            snapshot.fc.pid_i[axis] = pid.getIntegral();
+            snapshot.fc.pid_d[axis] = pid.getDerivative();
+            snapshot.fc.pid_out[axis] = pid.getOutput();
+        }
+        if (_count == FlightTelemetry::RECORD_CAPACITY) {
+            _head = (_head + 1) % FlightTelemetry::RECORD_CAPACITY;
+            --_count;
+            ++_overwritten;
+        }
+        auto& record = _records[(_head + _count) % FlightTelemetry::RECORD_CAPACITY];
+        FlightTelemetry::capture(record, snapshot, _overwritten, _previousDiagTxUs);
+        ++_count;
+        record.capture_us = micros() - capture_start;
+        g_fc.loop_peak_us = 0; // peak covers the entire 5Hz diagnostic window
+    }
+    char buf[FlightTelemetry::BASIC_CAPACITY];
+    const size_t len = FlightTelemetry::formatBasic(buf, sizeof(buf), snapshot);
+    if (len && _udp.beginPacket(target, _remotePort)) {
+        _udp.write((const uint8_t*)buf, len);
+        _udp.endPacket();
+    }
+    _previousTxUs = micros() - start_us;
+}
 
-    _udp.beginPacket(target, _remotePort);
-    _udp.write(buf);
-    _udp.endPacket();
+void TxTelem::drainDiagnostics() {
+    // This guard precedes all WiFi work: no additional diagnostic networking
+    // while motors can run. At most one 252-byte packet per 50ms after disarm.
+    if (g_fc.mode != FlightMode::DISARMED || !_count) return;
+    const uint32_t now = millis();
+    if (now - _lastDrainMs < 50) return;
+    _lastDrainMs = now;
+    if (WiFi.status() != WL_CONNECTED) return;
+    IPAddress target = WiFi.broadcastIP();
+    if (target == IPAddress(0, 0, 0, 0)) target = WiFi.gatewayIP();
+    if (target == IPAddress(0, 0, 0, 0)) return;
+    const uint32_t start = micros();
+    bool sent = false;
+    if (_udp.beginPacket(target, FlightTelemetry::DIAGNOSTIC_PORT)) {
+        const size_t written = _udp.write((const uint8_t*)&_records[_head], sizeof(_records[0]));
+        sent = _udp.endPacket() && written == sizeof(_records[0]);
+    }
+    _previousDiagTxUs = micros() - start;
+    if (sent) {
+        _head = (_head + 1) % FlightTelemetry::RECORD_CAPACITY;
+        --_count;
+    }
 }

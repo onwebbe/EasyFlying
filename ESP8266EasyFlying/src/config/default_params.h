@@ -17,10 +17,10 @@ namespace DefaultParams {
 
 // ─── Rate 内环 (500Hz) ────────────────────────────────
 // 单位 kp: (归一化out) / (dps error)
-// 针对 52.8g 重载机身阻尼调优: 适度平缓 P, 回落 I 防荡, 显著增强 D 项提供强效刹车阻尼
-constexpr float RATE_KP[3] = { 0.0025f, 0.0025f, 0.0036f };
-constexpr float RATE_KI[3] = { 0.030f,  0.030f,  0.030f  };
-constexpr float RATE_KD[3] = { 0.00010f, 0.00010f, 0.0f };
+// 针对 52.8g 底挂电池重载机身调优: P 调至柔顺 (38), I 调软防荡 (60), 增强 D 项刹车阻尼 (48)
+constexpr float RATE_KP[3] = { 0.0021f, 0.0021f, 0.0036f };
+constexpr float RATE_KI[3] = { 0.0225f, 0.0225f, 0.030f  };
+constexpr float RATE_KD[3] = { 0.000128f, 0.000128f, 0.0f };
 
 // Rate PID 的 D 项低通截止 Hz (gyro 已有 42Hz DLPF)
 constexpr float RATE_D_LPF_HZ = 80.0f;
@@ -33,8 +33,8 @@ constexpr float RATE_OUT_LIMIT = 0.35f;
 
 // ─── Angle 外环 (100Hz) ────────────────────────────────
 // 单位: dps_setpoint / deg_error, roll/pitch 共用, yaw 不走 angle 环
-// 柔化至 2.25 dps/deg (消除 1Hz 低频秋千式大摆幅极限环振荡)
-constexpr float ANGLE_KP[2] = { 2.25f, 2.25f };   // [roll, pitch]
+// 柔化至 1.62 dps/deg (disp=18, 彻底消除底挂电池 1.5Hz 钟摆式大摆动与猛冲失控)
+constexpr float ANGLE_KP[2] = { 1.62f, 1.62f };   // [roll, pitch]
 constexpr float ANGLE_KI[2] = { 0.0f, 0.0f };
 constexpr float ANGLE_KD[2] = { 0.0f, 0.0f };
 constexpr float ANGLE_I_LIMIT = 100.0f;         // dps
@@ -72,10 +72,10 @@ constexpr float RATE_D_SCALE  = 0.00008f / 30.0f;
 constexpr float ANGLE_P_SCALE = 4.5f     / 50.0f;
 
 // Configurator PID Tuning 页"显示值"的默认 (U8 0..255)
-constexpr uint8_t RATE_P_DISP[3] = { 45, 45, 65 };
-constexpr uint8_t RATE_I_DISP[3] = { 80, 80, 80 };
-constexpr uint8_t RATE_D_DISP[3] = { 38, 38,  0 };
-constexpr uint8_t ANGLE_P_DISP   = 25;
+constexpr uint8_t RATE_P_DISP[3] = { 38, 38, 65 };
+constexpr uint8_t RATE_I_DISP[3] = { 60, 60, 80 };
+constexpr uint8_t RATE_D_DISP[3] = { 48, 48,  0 };
+constexpr uint8_t ANGLE_P_DISP   = 18;
 
 // RC Tuning 默认 (Configurator "Rates" 页)
 constexpr uint8_t RC_RATE_DEFAULT        = 100;

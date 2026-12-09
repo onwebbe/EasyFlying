@@ -46,10 +46,10 @@ float Settings::joy2_deadzoneOffsetFB   = 0.05f;
 float Settings::joy2_deadzoneOffsetTurn = 0.05f;
 
 // ==================== 飞控 PID 参数 (Betaflight 0..255 刻度) ====================
-uint8_t Settings::fc_pid_angle_p = 25;
-uint8_t Settings::fc_pid_rate_p  = 45;
-uint8_t Settings::fc_pid_rate_i  = 80;
-uint8_t Settings::fc_pid_rate_d  = 38;
+uint8_t Settings::fc_pid_angle_p = 18;
+uint8_t Settings::fc_pid_rate_p  = 38;
+uint8_t Settings::fc_pid_rate_i  = 60;
+uint8_t Settings::fc_pid_rate_d  = 48;
 
 // ADS1115 通道配置
 const uint8_t Settings::ADS1115_ADDRESS       = 0x48;
@@ -180,10 +180,10 @@ void Settings::load() {
     }
 
     // 飞控 PID 参数
-    fc_pid_angle_p = doc["fc_pid_angle_p"] | 25;
-    fc_pid_rate_p  = doc["fc_pid_rate_p"]  | 45;
-    fc_pid_rate_i  = doc["fc_pid_rate_i"]  | 80;
-    fc_pid_rate_d  = doc["fc_pid_rate_d"]  | 38;
+    fc_pid_angle_p = doc["fc_pid_angle_p"] | 18;
+    fc_pid_rate_p  = doc["fc_pid_rate_p"]  | 38;
+    fc_pid_rate_i  = doc["fc_pid_rate_i"]  | 60;
+    fc_pid_rate_d  = doc["fc_pid_rate_d"]  | 48;
 
     Serial.printf("[Settings] Loaded /settings.json → J1 LR:[%.2f/%.2f/%.2f] UD:[%.2f/%.2f/%.2f] J2 FB:[%.2f/%.2f/%.2f] T:[%.2f/%.2f/%.2f]\n",
         joy1_voltageMinLR, joy1_voltageMidLR, joy1_voltageMaxLR,
@@ -250,8 +250,8 @@ void Settings::resetDefaults() {
     joy2_deadzoneOffsetFB   = 0.05f;
     joy2_deadzoneOffsetTurn = 0.05f;
 
-    fc_pid_angle_p = 25;
-    fc_pid_rate_p  = 45;
-    fc_pid_rate_i  = 80;
-    fc_pid_rate_d  = 38;
+    fc_pid_angle_p = 18;
+    fc_pid_rate_p  = 38;
+    fc_pid_rate_i  = 60;
+    fc_pid_rate_d  = 48;
 }

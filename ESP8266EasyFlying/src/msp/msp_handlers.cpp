@@ -187,10 +187,9 @@ bool handle(uint8_t cmd, const uint8_t* data, uint8_t size) {
     }
     case MSP_ATTITUDE: {
         // roll (2B, 0.1°, -1800..1800), pitch (2B, 0.1°, -900..900), yaw (2B, °)
-        // M8+: pitch 符号翻, 实测 "抬头 板子 → Configurator 低头" 对不上 (内部 ENU 惯例
-        // pitch 机头上 +, BTFL Configurator Setup 立方体渲染反向). 只在 MSP 出口翻,
-        // 不动 g_fc.att.pitch_deg 以保持 Mahony/PID 符号链路一致.
-        // M8+: yaw 同样翻 (实测板子左转 Configurator 右转), 且 yaw_deg 内部 0..360
+        // FLU → BF 显示边界: roll 不变; pitch 下俯+ → 上仰+, yaw 左转+ → 右转+.
+        // Mahony / PID 保持 FLU 原值, 避免显示约定污染控制环.
+        // yaw_deg 内部 0..360.
         // 翻完后要归到 ±180 (BTFL MSP_ATTITUDE 期望 int16 degree).
         int16_t yaw_bf = (int16_t)(-g_fc.att.yaw_deg);
         if (yaw_bf >  180) yaw_bf -= 360;

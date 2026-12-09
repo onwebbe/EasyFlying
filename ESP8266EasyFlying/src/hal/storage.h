@@ -3,14 +3,14 @@
 
 struct __attribute__((packed)) PersistBlock {
     uint16_t magic;          // 0x8266
-    uint8_t  version;        // M4=1, M5+=2, M14+=3 (加 attitude_offset_*)
+    uint8_t  version;        // V3 加 attitude_offset_*; V7 pitch 零偏采用 FLU 符号
     uint8_t  frame;          // 0=quad 1=plane (reserved, write current compile frame)
     uint8_t  pid[10][3];     // 30B, BF display values
     uint8_t  rc_tuning[23];  // M5: BF 4.3 MSP_SET_RC_TUNING 完整 raw payload 透传缓存.
                              // version 2 新字段, 替换 M4 的 rc_rate/rc_expo/roll_pitch_rate/yaw_rate 4B.
     int16_t  gyro_bias[3];   // 6B, reserved for future (write 0 for now)
     float    attitude_offset_roll_deg;   // V3: IMU 水平安装 roll 偏移 (Joy1 长按 3s 标定)
-    float    attitude_offset_pitch_deg;  // V3: IMU 水平安装 pitch 偏移
+    float    attitude_offset_pitch_deg;  // V7: FLU pitch 偏移, 机头下俯为正
     uint16_t crc;            // CRC16-CCITT over everything above
 };
 static_assert(sizeof(PersistBlock) <= 128, "EEPROM budget exceeded");
@@ -25,7 +25,7 @@ public:
 
 private:
     bool _loadedFromEeprom = false;   // begin() 内置位
-    bool _needsUpgradeSave = false;   // M14+: load() 从 V2 迁移成功, begin() 收尾 save() 升 V3
+    bool _needsUpgradeSave = false;   // load() 迁移成功, begin() 收尾 save() 升当前版本
 };
 
 extern Storage g_storage;

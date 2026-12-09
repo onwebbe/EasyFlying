@@ -6,6 +6,6 @@
 #endif
 
 #define FW_NAME     "ESP8266EasyFlying"
-#define FW_VERSION  "0.3.0-M3"
+#define FW_VERSION  "0.3.2-diag"
 
 #endif // FW_VERSION_H

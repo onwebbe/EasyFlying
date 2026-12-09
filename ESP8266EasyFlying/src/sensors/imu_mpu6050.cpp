@@ -188,13 +188,14 @@ void ImuMpu6050::read(float gyro_dps[3], float accel_g[3]) {
     _lastRawA[0] = raw[0]; _lastRawA[1] = raw[1]; _lastRawA[2] = raw[2];
     _lastRawG[0] = raw[3]; _lastRawG[1] = raw[4]; _lastRawG[2] = raw[5];
 
-    // 轴系对齐 BTFL: 只翻 ax (pitch 稳态要求). 两种芯片首次装车假设摆放一致,
-    // 换 QMI 后首飞如 pitch/roll 反向则在此处 iterate (正负号 / 轴交换).
+    // 机体系 FLU: X 向前、Y 向左、Z 向上 (MPU6050 安装方向已确认).
+    // accel / gyro 必须在同一个右手坐标系; 不能为显示方向单独翻 ax.
+    // QMI8658 分支要求同样的安装朝向; 其他安装必须对两组向量统一旋转.
     gyro_dps[0] = (raw[3] - _gyroBias[0]) / _gyroLsbPerDps;
     gyro_dps[1] = (raw[4] - _gyroBias[1]) / _gyroLsbPerDps;
     gyro_dps[2] = (raw[5] - _gyroBias[2]) / _gyroLsbPerDps;
 
-    accel_g[0] = -raw[0] / _accelLsbPerG;    // ★ 翻 ax
+    accel_g[0] =  raw[0] / _accelLsbPerG;
     accel_g[1] =  raw[1] / _accelLsbPerG;
     accel_g[2] =  raw[2] / _accelLsbPerG;
 }

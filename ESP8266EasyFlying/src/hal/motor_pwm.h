@@ -40,6 +40,7 @@ public:
     void write(const float in[4]);              // 要求 _running==true
     void allOff();                              // 要求 _running==true
     bool isPwmRunning() const { return _running; }
+    uint16_t duty(uint8_t channel) const { return _duty[channel]; } // 最近写入值, 非转速测量
 
 private:
     static constexpr uint8_t PIN_M1 = 12;
@@ -65,9 +66,10 @@ private:
 #if defined(FRAME_PLANE)
     static uint16_t mapServo(float in);         // plane 舵机: 0..1 → DUTY_MIN..DUTY_MAX, 0.5=CENTER
 #endif
-    static void writePin(uint8_t pin, uint16_t duty);
+    void writePin(uint8_t pin, uint16_t duty);
 
     bool _running = false;                      // M12: TIM1 当前是否被 analogWrite 占用
+    uint16_t _duty[4] = {0, 0, 0, 0};
 };
 
 #endif // MOTOR_PWM_H
